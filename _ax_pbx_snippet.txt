@@ -1,0 +1,47 @@
+/* Begin PBXBuildFile section (AX/lara) */
+		C1A00000000000000000000 /* LaraBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000000 /* LaraBridge.m */; };
+		C1A00000000000000000001 /* UUAXOverlay.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000001 /* UUAXOverlay.m */; };
+		C1A00000000000000000002 /* RemoteCall.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000002 /* RemoteCall.m */; };
+		C1A00000000000000000003 /* exc.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000003 /* exc.m */; };
+		C1A00000000000000000004 /* pac.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000004 /* pac.m */; };
+		C1A00000000000000000005 /* thread.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000005 /* thread.m */; };
+		C1A00000000000000000006 /* vm.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000006 /* vm.m */; };
+		C1A00000000000000000007 /* darksword.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000007 /* darksword.m */; };
+		C1A00000000000000000008 /* decrypt.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000008 /* decrypt.m */; };
+		C1A00000000000000000009 /* offsets.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000009 /* offsets.m */; };
+		C1A0000000000000000000A /* apfs.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A0000000000000000000A /* apfs.m */; };
+		C1A0000000000000000000B /* rc.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A0000000000000000000B /* rc.m */; };
+		C1A0000000000000000000C /* sbx.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A0000000000000000000C /* sbx.m */; };
+		C1A0000000000000000000D /* vfs.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A0000000000000000000D /* vfs.m */; };
+		C1A0000000000000000000E /* vnode.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A0000000000000000000E /* vnode.m */; };
+		C1A0000000000000000000F /* persistence.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A0000000000000000000F /* persistence.m */; };
+		C1A00000000000000000010 /* screentime.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000010 /* screentime.m */; };
+		C1A00000000000000000011 /* utils.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000011 /* utils.m */; };
+		C1A00000000000000000064 /* libxpf.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000064 /* libxpf.dylib */; };
+		C1A00000000000000000065 /* libgrabkernel2.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = B1A00000000000000000065 /* libgrabkernel2.dylib */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section (AX/lara) */
+		B1A00000000000000000000 /* LaraBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Bridge/LaraBridge.m"; sourceTree = "<group>"; };
+		B1A00000000000000000001 /* UUAXOverlay.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Bridge/UUAXOverlay.m"; sourceTree = "<group>"; };
+		B1A00000000000000000002 /* RemoteCall.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/TaskRop/RemoteCall.m"; sourceTree = "<group>"; };
+		B1A00000000000000000003 /* exc.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/TaskRop/exc.m"; sourceTree = "<group>"; };
+		B1A00000000000000000004 /* pac.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/TaskRop/pac.m"; sourceTree = "<group>"; };
+		B1A00000000000000000005 /* thread.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/TaskRop/thread.m"; sourceTree = "<group>"; };
+		B1A00000000000000000006 /* vm.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/TaskRop/vm.m"; sourceTree = "<group>"; };
+		B1A00000000000000000007 /* darksword.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/darksword.m"; sourceTree = "<group>"; };
+		B1A00000000000000000008 /* decrypt.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/decrypt.m"; sourceTree = "<group>"; };
+		B1A00000000000000000009 /* offsets.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/offsets.m"; sourceTree = "<group>"; };
+		B1A0000000000000000000A /* apfs.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/pe/apfs.m"; sourceTree = "<group>"; };
+		B1A0000000000000000000B /* rc.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/pe/rc.m"; sourceTree = "<group>"; };
+		B1A0000000000000000000C /* sbx.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/pe/sbx.m"; sourceTree = "<group>"; };
+		B1A0000000000000000000D /* vfs.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/pe/vfs.m"; sourceTree = "<group>"; };
+		B1A0000000000000000000E /* vnode.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/pe/vnode.m"; sourceTree = "<group>"; };
+		B1A0000000000000000000F /* persistence.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/persistence.m"; sourceTree = "<group>"; };
+		B1A00000000000000000010 /* screentime.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/screentime.m"; sourceTree = "<group>"; };
+		B1A00000000000000000011 /* utils.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Vendor/lara/kexploit/utils.m"; sourceTree = "<group>"; };
+		B1A00000000000000000064 /* libxpf.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = "libxpf.dylib"; sourceTree = "<group>"; };
+		B1A00000000000000000065 /* libgrabkernel2.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = "libgrabkernel2.dylib"; sourceTree = "<group>"; };
+		B1A000000000000000000FFF /* UU加速器-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "UU加速器-Bridging-Header.h"; sourceTree = "<group>"; };
+		B1A000000000000000000FFE /* app.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "app.entitlements"; sourceTree = "<group>"; };
+/* End PBXFileReference section */

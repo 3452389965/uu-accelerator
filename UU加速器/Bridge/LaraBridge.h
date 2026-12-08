@@ -1,0 +1,56 @@
+//
+//  LaraBridge.h
+//  UU加速器
+//
+//  Swift → DarkSword / lara 内核底座的门面。
+//  所有 ds_* 调用收敛在这里，Swift 侧不直接碰 C 函数。
+//
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@interface LaraBridge : NSObject
+
++ (instancetype)shared;
+
+/// 解析 Documents/kernelcache 得到真实 kernproc/allproc/t1sz_boot 偏移。
+/// 只读本地文件，不联网；在 ds_run() 成功之后调用（避免 socket 污染与全局偏移竞态）。
+- (BOOL)prepareOffsets;
+
+/// 本地 kernelcache 是否已解析成功（幂等，重复调用直接返回 YES）。
+@property (nonatomic, readonly) BOOL offsetsReady;
+
+/// 在后台队列调用；内部执行 ds_run()。返回 0 表示成功。
+- (int)runExploit;
+- (BOOL)ready;
+- (uint64_t)kernelBase;
+- (uint64_t)kernelSlide;
+
+/// 内核读写（已处理 PAC / xpaci）。
+- (uint64_t)read64:(uint64_t)address;
+- (uint32_t)read32:(uint64_t)address;
+- (BOOL)readBytes:(uint64_t)address into:(void *)buffer length:(uint64_t)length;
+- (void)write64:(uint64_t)address value:(uint64_t)value;
+
+/// AX 式进程/任务定位（kread 遍历，不伪造 task port）。
+- (uint64_t)findProcessNamed:(NSString *)name;
+- (uint64_t)taskForProcess:(uint64_t)proc;
+- (uint32_t)pidForProcess:(uint64_t)proc;
+- (uint64_t)vmMapForTask:(uint64_t)task;
+- (uint64_t)ipcPortObjectForTask:(uint64_t)task port:(mach_port_t)port;
+- (uint64_t)kobjectForIpcPort:(uint64_t)port;
+
+/// 日志转发：block 在 lara 内部线程回调，调用方负责派发到 UULOG。
+- (void)setLogHandler:(void (^ _Nullable)(const char *message))handler;
+- (void)setProgressHandler:(void (^ _Nullable)(double progress))handler;
+
+/// App 启动时调用一次：把 lara 日志/进度回调接到 UULOG（在 Swift 侧注册，避免 ObjC init 捕获 self）。
+- (void)installDefaultHandlersIfNeeded;
+
+/// lara 内部日志（printf）重定向到 UULOG 用的最近一条消息。
+@property (nonatomic, copy) NSString *lastLaraLog;
+
+@end
+
+NS_ASSUME_NONNULL_END

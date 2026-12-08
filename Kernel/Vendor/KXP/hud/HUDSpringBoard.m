@@ -1,0 +1,591 @@
+//
+//  HUDSpringBoard.m — 跨 App 悬浮球 / 自治控制面（运行在 SpringBoard 进程内）
+//
+//  对齐《UU加速器开发.md》§10–§14 + AX Pro Max 1.5.3 技术栈：
+//   - 野生 UIWindow：alloc/initWithFrame，禁止 initWithWindowScene:
+//   - windowLevel = 10000000.0，**不用 makeKeyAndVisible**，用 setHidden:NO
+//   - 球 54pt / 圆角 27 / 主色 #12a9b8 / 初始 (20,100)，compact/full 球心不跳位
+//   - 租约：mach port RECEIVE + 心跳，3s 超时清理（App 死后球可在 SB 内自治）
+//   - AX L7 CoreAnimation 绘制层（AXHUDRenderer）进程内直调
+//   - 菜单动作（绘制/过直播/退出自身/退出游戏/退出HUD）全部在 SB 内消费，
+//     不经过 RemoteCall exception handler，规避「App 被杀 → CoverSheet 卡死 → 锁屏」。
+//
+//  mach 消息协议（App → SpringBoard，lease port）：
+//   msgh_id=0  心跳，续租
+//   msgh_id=1  移动请求（兼容保留）
+//   msgh_id=2  teardown（移除窗口）
+//   msgh_id=3  设置目标进程名：body 为以 0 结尾的 UTF-8 字符串（p_comm）
+//   msgh_id=4  设置绘制开关：body 一个 uint32（0=关 1=开）
+//   msgh_id=5  设置 UU 自身进程名：body 为以 0 结尾的 UTF-8 字符串（p_comm）
+//
+
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+#import <mach/mach.h>
+#import <mach/bootstrap.h>
+#import <mach/mach_time.h>
+#import <dispatch/dispatch.h>
+#import <sys/sysctl.h>
+#import <sys/param.h>
+#import <signal.h>
+#import <string.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import "AXHUDRenderer.h"   // AX L7 绘制层（CoreAnimation 轨）
+#import "uu_ball_icon.h"    // UU加速器 AppIcon（内嵌 PNG）
+
+// iOS 26.x SDK 不再公开导出 bootstrap_* 私有 Mach API，显式声明避免 C99 隐式声明错误。
+extern kern_return_t bootstrap_register(mach_port_t bp, const char *service_name, mach_port_t service_port);
+extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name, mach_port_t *service_port);
+
+#define KXP_HUD_TAG 0x4B585048  /* 'KXPH' */
+#define UU_LEASE_NAME "com.yourteam.uuapp.lease"
+#define UU_TOUCH_NAME "com.yourteam.uuapp.touch"
+#define UU_WINDOW_LEVEL 10000000.0
+#define UU_BALL_SIZE 54.0
+#define UU_MENU_BUTTON_H 30.0
+// App 与 SpringBoard 跨 bootstrap 命名空间，进程名走共享文件传递。
+#define UU_TARGET_PROC_FILE "/tmp/uu_target_proc"   // 游戏 p_comm
+#define UU_SELF_PROC_FILE   "/tmp/uu_self_proc"     // UU App 自身 p_comm
+
+// 读一个以 0/换行结尾的 UTF-8 进程名文件，失败返回 nil。
+static NSString *uu_read_proc_file(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return nil;
+    char buf[128] = {0};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return nil;
+    buf[n] = '\0';
+    // 去掉尾部换行/空格。
+    while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r' || buf[n-1] == ' ')) {
+        buf[--n] = '\0';
+    }
+    if (n == 0) return nil;
+    return [NSString stringWithUTF8String:buf];
+}
+
+// 菜单动作枚举（与 AXOverlay.panelActionHandler 的 action 编号一致）：
+// 1=绘制功能 2=过直播开关 3=退出自身App 4=退出游戏 5=退出HUD
+typedef NS_ENUM(NSUInteger, UUMenuAction) {
+    UUMenuActionDraw      = 1,
+    UUMenuActionCapture   = 2,
+    UUMenuActionQuitSelf  = 3,
+    UUMenuActionQuitGame  = 4,
+    UUMenuActionQuitHUD   = 5,
+};
+
+// 宿主 → App 的触摸坐标消息（App 侧 HIDTouchManager 状态机消费）。
+typedef struct {
+    mach_msg_header_t header;
+    uint32_t phase;   // 0=DOWN, 1=MOVE, 2=UP
+    double x;
+    double y;
+} uu_touch_msg;
+
+// App → SpringBoard 的带 body 租约消息。
+typedef struct {
+    mach_msg_header_t header;
+    char body[256];
+} uu_lease_msg;
+
+static mach_port_t gTouchSinkPort = MACH_PORT_NULL;
+static mach_port_t gTouchPort = MACH_PORT_NULL;
+
+static void uu_send_touch(uint32_t phase, CGPoint p)
+{
+    if (gTouchSinkPort == MACH_PORT_NULL) {
+        kern_return_t kr = bootstrap_look_up(bootstrap_port, "com.yourteam.uuapp.touch.sink", &gTouchSinkPort);
+        if (kr != KERN_SUCCESS) gTouchSinkPort = MACH_PORT_NULL;
+    }
+    mach_port_t target = gTouchSinkPort;
+    if (target == MACH_PORT_NULL) return;
+    uu_touch_msg msg = {0};
+    msg.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+    msg.header.msgh_remote_port = target;
+    msg.header.msgh_local_port = MACH_PORT_NULL;
+    msg.header.msgh_id = 100;
+    msg.header.msgh_size = (mach_msg_size_t)sizeof(msg);
+    msg.phase = phase;
+    msg.x = p.x;
+    msg.y = p.y;
+    kern_return_t kr = mach_msg(&msg.header, MACH_SEND_MSG, (mach_msg_size_t)sizeof(msg),
+                                0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+    if (kr != KERN_SUCCESS) gTouchSinkPort = MACH_PORT_NULL;
+}
+
+static inline uint64_t uu_now_ns(void) { return mach_absolute_time(); }
+
+#pragma mark - 全局状态
+
+static UIWindow *gWindow;
+static UIView   *gBall;
+static UIView   *gPanel;
+static UIView   *gDim;
+static UIView   *gDrawHost;         // AX L7 绘制层宿主 view
+static AXHUDCanvasRenderer *gRenderer;
+static BOOL      gInstalled;
+static BOOL      gFullGeometry;
+static BOOL      gDrawEnabled = NO;
+static BOOL      gCaptureBypass = NO;
+static UITextField *gCaptureField;  // AX L8：secureTextEntry 诱饵，切 UIScreen.isCaptured
+static CGPoint   gBallCenter;
+static NSString *gTargetProcName = @"";  // App 通过 msgh_id=3 写入的 p_comm
+static NSString *gSelfProcName   = @"";  // App 通过 msgh_id=5 写入的自身 p_comm
+
+static mach_port_t gLeasePort = MACH_PORT_NULL;
+static dispatch_source_t gLeaseRecvSource;
+static dispatch_source_t gLeaseTimerSource;
+static uint64_t gLeaseDeadline = 0;
+static dispatch_queue_t gLeaseQueue;
+
+static UIColor *uuCyan(void) {
+    return [UIColor colorWithRed:0x12/255.0 green:0xa9/255.0 blue:0xb8/255.0 alpha:1.0];
+}
+
+#pragma mark - 进程终止（SpringBoard 内自治）
+
+// sysctl(KERN_PROC_ALL) 枚举 + p_comm 精确比较 + kill(SIGKILL)。
+// 返回 >0 为被杀 pid，<=0 为错误码；绝不杀自身（SpringBoard）。
+static int uu_kill_process_named(const char *name) {
+    if (!name || name[0] == '\0') return -1;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) return -2;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(size);
+    if (!procs) return -3;
+    if (sysctl(mib, 4, procs, &size, NULL, 0) != 0) { free(procs); return -4; }
+    size_t count = size / sizeof(struct kinfo_proc);
+    int result = -5;
+    for (size_t i = 0; i < count; i++) {
+        if (strncmp(procs[i].kp_proc.p_comm, name, MAXCOMLEN) == 0) {
+            pid_t pid = procs[i].kp_proc.p_pid;
+            if (pid == getpid()) { result = -7; break; }  // 禁止自杀 SpringBoard
+            result = (kill(pid, SIGKILL) == 0) ? (int)pid : -6;
+            break;
+        }
+    }
+    free(procs);
+    return result;
+}
+
+// 同步 App 写入的进程名（每次杀进程前刷新，避免 mach 命名空间隔离导致消息收不到）。
+static void uu_refresh_proc_names(void) {
+    NSString *t = uu_read_proc_file(UU_TARGET_PROC_FILE);
+    if (t.length > 0) gTargetProcName = [t copy];
+    NSString *s = uu_read_proc_file(UU_SELF_PROC_FILE);
+    if (s.length > 0) gSelfProcName = [s copy];
+}
+
+// 找 UU App 的 pid：UU App 的 p_comm 与实际可执行文件相关，优先用注入时记录的
+// 目标进程名；找不到时返回 -5，由菜单日志体现，不影响球存活。
+static int uu_kill_uu_app(void) {
+    uu_refresh_proc_names();
+    if (gSelfProcName.length > 0) {
+        return uu_kill_process_named(gSelfProcName.UTF8String);
+    }
+    return -5;
+}
+
+#pragma mark - AX L7 绘制层
+
+static UIColor *uu_draw_color(void) {
+    return [UIColor colorWithRed:0.07 green:0.85 blue:1.0 alpha:0.95]; // AX 默认描边青
+}
+
+static void uu_render_draw_frame(void)
+{
+    if (!gDrawEnabled || !gRenderer || !gDrawHost) return;
+    [gRenderer beginFrame];
+    CGSize s = gDrawHost.bounds.size;
+    // AX 同款起手演示：四角准星 + 中心十字 + 一条示意线。
+    // 真正的游戏坐标要由 App 通过 mach 消息喂进来；当前先画出可验证的 CA 命令链。
+    CGFloat m = 24.0, w = s.width, h = s.height;
+    UIColor *c = uu_draw_color();
+    [gRenderer addRect:CGRectMake(m, m, 60, 60) color:c rounding:2 flags:0 thickness:2];
+    [gRenderer addRect:CGRectMake(w-m-60, m, 60, 60) color:c rounding:2 flags:0 thickness:2];
+    [gRenderer addLineFrom:CGPointMake(w/2-14, h/2) to:CGPointMake(w/2+14, h/2)
+                     color:c thickness:1.5];
+    [gRenderer addLineFrom:CGPointMake(w/2, h/2-14) to:CGPointMake(w/2, h/2+14)
+                     color:c thickness:1.5];
+    [gRenderer addCircleAt:CGPointMake(w/2, h/2) radius:8 color:c filled:NO thickness:1.5];
+    [gRenderer addText:@"DRAW" position:CGPointMake(w/2, h/2+34) fontSize:12 color:c];
+    [gRenderer endFrame];
+}
+
+static void uu_set_draw_enabled(BOOL enabled)
+{
+    gDrawEnabled = enabled;
+    if (enabled && !gRenderer && gDrawHost) {
+        gRenderer = [[AXHUDCanvasRenderer alloc] initWithHostLayer:gDrawHost.layer];
+    }
+    gDrawHost.hidden = !enabled;
+    if (enabled) uu_render_draw_frame();
+    NSLog(@"[UU-DRAW] enabled=%d renderer=%p", enabled ? 1 : 0, gRenderer);
+}
+
+// AX L8：过直播 —— secureTextEntry 让 UIScreen.isCaptured 在录屏/直播时翻转，
+// 这里维持一个隐藏 UITextField，避免系统回收导致开关失效。
+static void uu_set_capture_bypass(BOOL enabled)
+{
+    gCaptureBypass = enabled;
+    if (enabled && !gCaptureField) {
+        gCaptureField = [[UITextField alloc] initWithFrame:CGRectZero];
+        gCaptureField.secureTextEntry = YES;
+        gCaptureField.hidden = YES;
+        [gWindow.rootViewController.view addSubview:gCaptureField];
+    }
+    gCaptureField.secureTextEntry = enabled;
+    NSLog(@"[UU-CAPTURE] bypass=%d captured=%d", enabled?1:0,
+          [UIScreen mainScreen].isCaptured ? 1 : 0);
+}
+
+#pragma mark - 菜单（SpringBoard 内自治，不依赖 App reply）
+
+@interface UUMenuButton : UIButton
+@property (nonatomic, assign) UUMenuAction action;
+@end
+@implementation UUMenuButton
+@end
+
+@interface KXPPanelView : UIView
+@end
+
+@implementation KXPPanelView
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.94];
+        self.layer.cornerRadius = 18;
+        self.layer.masksToBounds = YES;
+
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, frame.size.width-28, 26)];
+        title.text = @"UU加速器";
+        title.textColor = [UIColor whiteColor];
+        title.font = [UIFont boldSystemFontOfSize:15];
+        [self addSubview:title];
+
+        NSArray *titles = @[@"1 绘制功能", @"2 过直播开关", @"3 退出自身App",
+                            @"4 退出游戏", @"5 退出HUD"];
+        for (NSUInteger i = 0; i < titles.count; i++) {
+            UUMenuButton *b = [UUMenuButton buttonWithType:UIButtonTypeCustom];
+            b.action = (UUMenuAction)(i + 1);
+            b.frame = CGRectMake(14, 40 + i*(UU_MENU_BUTTON_H+4),
+                                 frame.size.width-28, UU_MENU_BUTTON_H);
+            [b setTitle:titles[i] forState:UIControlStateNormal];
+            b.titleLabel.font = [UIFont systemFontOfSize:13];
+            b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+            [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+            b.layer.cornerRadius = 6;
+            [b addTarget:self action:@selector(onAction:) forControlEvents:UIControlEventTouchUpInside];
+            [self addSubview:b];
+        }
+
+        UIView *accent = [[UIView alloc] initWithFrame:CGRectMake(10, 12, 4, 20)];
+        accent.backgroundColor = uuCyan();
+        accent.layer.cornerRadius = 2;
+        [self addSubview:accent];
+    }
+    return self;
+}
+
+- (void)onAction:(UUMenuButton *)sender
+{
+    NSLog(@"[UU-MENU] panel action=%lu", (unsigned long)sender.action);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        switch (sender.action) {
+            case UUMenuActionDraw:
+                uu_set_draw_enabled(!gDrawEnabled);
+                break;
+            case UUMenuActionCapture:
+                uu_set_capture_bypass(!gCaptureBypass);
+                break;
+            case UUMenuActionQuitSelf: {
+                // 只 kill UU App，绝不调用 destroyRemoteCall / teardown 窗口。
+                int pid = uu_kill_uu_app();
+                NSLog(@"[UU-KILL] self pid=%d", pid);
+                break;
+            }
+            case UUMenuActionQuitGame: {
+                uu_refresh_proc_names();
+                int pid = uu_kill_process_named(gTargetProcName.UTF8String);
+                NSLog(@"[UU-KILL] game name=%@ pid=%d", gTargetProcName, pid);
+                break;
+            }
+            case UUMenuActionQuitHUD:
+                gFullGeometry = NO;
+                gPanel.hidden = YES;  // 只收面板，球和窗口留着
+                gDim.hidden = YES;
+                break;
+        }
+    });
+}
+
+@end
+
+#pragma mark - 球
+
+@interface KXPBallView : UIView
+@end
+
+@implementation KXPBallView
+{
+    UIImageView *_iconView;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = [UIColor clearColor];
+        self.layer.cornerRadius = frame.size.width / 2.0;
+        self.layer.masksToBounds = YES;
+        self.layer.borderWidth = 0; // AX 文档：border 曾触发锁屏，禁用
+
+        NSData *png = [NSData dataWithBytes:uu_ball_icon_png length:uu_ball_icon_png_len];
+        UIImage *icon = [UIImage imageWithData:png];
+        if (icon) {
+            _iconView = [[UIImageView alloc] initWithImage:icon];
+            _iconView.frame = self.bounds;
+            _iconView.contentMode = UIViewContentModeScaleAspectFill;
+            _iconView.clipsToBounds = YES;
+            _iconView.layer.cornerRadius = frame.size.width / 2.0;
+            _iconView.layer.masksToBounds = YES;
+            _iconView.userInteractionEnabled = NO;
+            [self addSubview:_iconView];
+        } else {
+            self.backgroundColor = uuCyan();
+        }
+
+        [self addGestureRecognizer:[[UIPanGestureRecognizer alloc]
+                                    initWithTarget:self action:@selector(onPan:)]];
+        [self addGestureRecognizer:[[UITapGestureRecognizer alloc]
+                                    initWithTarget:self action:@selector(onTap:)]];
+    }
+    return self;
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
+{
+    UIView *hit = [super hitTest:point withEvent:event];
+    return hit == self ? self : (CGRectContainsPoint(self.bounds, point) ? self : nil);
+}
+
+- (void)onPan:(UIPanGestureRecognizer *)g
+{
+    UIView *host = self.superview;
+    if (!host) return;
+    CGPoint t = [g translationInView:host];
+    CGPoint c = self.center;
+    c.x += t.x; c.y += t.y;
+    [g setTranslation:CGPointZero inView:host];
+    CGFloat r = self.bounds.size.width / 2.0;
+    CGFloat inset = r + 6.0;
+    c.x = MAX(inset, MIN(host.bounds.size.width - inset, c.x));
+    c.y = MAX(inset + 40.0, MIN(host.bounds.size.height - inset - 30.0, c.y));
+    self.center = c;
+    gBallCenter = c;
+    if (g.state == UIGestureRecognizerStateBegan) uu_send_touch(0, c);
+    uu_send_touch(1, c);
+    if (g.state == UIGestureRecognizerStateEnded) uu_send_touch(2, c);
+}
+
+- (void)onTap:(UITapGestureRecognizer *)g
+{
+    if (g.state != UIGestureRecognizerStateEnded) return;
+    CGPoint c = self.center;
+    uu_send_touch(0, c);
+    uu_send_touch(2, c);
+    gFullGeometry = !gFullGeometry;
+    [self applyGeometry];
+    NSLog(@"[UU-WIN] HUDGEOM %@", gFullGeometry ? @"full" : @"compact");
+}
+
+- (void)applyGeometry
+{
+    UIView *host = self.superview;
+    if (!host) return;
+    if (gFullGeometry) {
+        gDim.hidden = NO;
+        gDim.frame = host.bounds;
+        gPanel.hidden = NO;
+        // 面板避开球：球在左上时面板居中；球被拖到中间时面板下移。
+        CGRect base = CGRectMake((host.bounds.size.width - 320)/2.0,
+                                 (host.bounds.size.height - 268)/2.0, 320, 230);
+        if (CGRectContainsPoint(base, gBallCenter)) {
+            base.origin.y = MIN(host.bounds.size.height - base.size.height - 8,
+                                gBallCenter.y + UU_BALL_SIZE/2.0 + 12);
+        }
+        gPanel.frame = base;
+    } else {
+        gDim.hidden = YES;
+        gPanel.hidden = YES;
+    }
+}
+
+@end
+
+#pragma mark - 租约（App 死后 SB 自治）
+
+static void uu_remove_overlay(BOOL clearState)
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            [gBall removeFromSuperview];
+            [gPanel removeFromSuperview];
+            [gDim removeFromSuperview];
+            [gDrawHost removeFromSuperview];
+            gWindow.rootViewController = nil;
+            gWindow.hidden = YES;
+            gWindow = nil;
+            gBall = nil; gPanel = nil; gDim = nil; gDrawHost = nil; gRenderer = nil;
+            gInstalled = NO;
+            gDrawEnabled = NO;
+            gFullGeometry = NO;
+            if (clearState) { gTargetProcName = @""; gSelfProcName = @""; }
+        } @catch (NSException *e) {
+            NSLog(@"[UU-LIFE] teardown threw: %@", e);
+        }
+    });
+}
+
+static void uu_lease_install(void)
+{
+    if (gLeasePort != MACH_PORT_NULL) return;
+    kern_return_t kr = mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &gLeasePort);
+    if (kr != KERN_SUCCESS) { NSLog(@"[UU-LIFE] lease allocate failed kr=%d", kr); return; }
+    mach_port_insert_right(mach_task_self_, gLeasePort, gLeasePort, MACH_MSG_TYPE_MAKE_SEND);
+    kr = bootstrap_register(bootstrap_port, UU_LEASE_NAME, gLeasePort);
+    if (kr != KERN_SUCCESS) NSLog(@"[UU-LIFE] bootstrap_register failed kr=%d", kr);
+
+    kr = mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &gTouchPort);
+    if (kr == KERN_SUCCESS) {
+        mach_port_insert_right(mach_task_self_, gTouchPort, gTouchPort, MACH_MSG_TYPE_MAKE_SEND);
+        kr = bootstrap_register(bootstrap_port, UU_TOUCH_NAME, gTouchPort);
+        if (kr != KERN_SUCCESS) NSLog(@"[UU-HID] touch port register failed kr=%d", kr);
+    }
+
+    gLeaseQueue = dispatch_queue_create("com.yourteam.uuapp.hud.lease", DISPATCH_QUEUE_SERIAL);
+    gLeaseRecvSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV,
+                                              (uintptr_t)gLeasePort, 0, gLeaseQueue);
+    dispatch_source_set_event_handler(gLeaseRecvSource, ^{
+        uu_lease_msg msg = {0};
+        kern_return_t r = mach_msg(&msg.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                   0, sizeof(msg), gLeasePort, 100, MACH_PORT_NULL);
+        if (r != KERN_SUCCESS) return;
+        uint32_t id = msg.header.msgh_id;
+        if (id == 2) {
+            NSLog(@"[UU-LIFE] teardown msg received");
+            uu_remove_overlay(YES);
+            return;
+        }
+        if (id == 3) { // 设置目标进程名
+            msg.body[sizeof(msg.body)-1] = '\0';
+            NSString *name = [NSString stringWithUTF8String:msg.body];
+            if (name.length > 0) {
+                gTargetProcName = [name copy];
+                NSLog(@"[UU-LIFE] target proc=%@", gTargetProcName);
+            }
+        }
+        if (id == 5) { // 设置 UU 自身进程名
+            msg.body[sizeof(msg.body)-1] = '\0';
+            NSString *name = [NSString stringWithUTF8String:msg.body];
+            if (name.length > 0) {
+                gSelfProcName = [name copy];
+                NSLog(@"[UU-LIFE] self proc=%@", gSelfProcName);
+            }
+        }
+        if (id == 4) { // 绘制开关（body 首 4 字节 uint32）
+            uint32_t on = 0;
+            memcpy(&on, msg.body, sizeof(on));
+            dispatch_async(dispatch_get_main_queue(), ^{ uu_set_draw_enabled(on != 0); });
+        }
+        if (id == 0 || id == 1 || id == 3 || id == 4 || id == 5) {
+            gLeaseDeadline = uu_now_ns() + 3ULL * NSEC_PER_SEC;
+        }
+    });
+    dispatch_resume(gLeaseRecvSource);
+    gTouchSinkPort = MACH_PORT_NULL;
+
+    gLeaseTimerSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gLeaseQueue);
+    dispatch_source_set_timer(gLeaseTimerSource, DISPATCH_TIME_NOW, 1*NSEC_PER_SEC, 0);
+    dispatch_source_set_event_handler(gLeaseTimerSource, ^{
+        if (gLeaseDeadline == 0) { gLeaseDeadline = uu_now_ns() + 3ULL*NSEC_PER_SEC; }
+        // 注意：App 死后不摘球（自治）；仅在从未收到心跳且未安装时清理空状态。
+        if (uu_now_ns() > gLeaseDeadline && gInstalled) {
+            NSLog(@"[UU-LIFE] lease timeout -> keep autonomous HUD (no App dependency)");
+            gLeaseDeadline = uu_now_ns() + 3ULL*NSEC_PER_SEC;
+        }
+    });
+    dispatch_resume(gLeaseTimerSource);
+    NSLog(@"[UU-LIFE] lease established name=%s", UU_LEASE_NAME);
+}
+
+#pragma mark - install
+
+static void kxp_install(void)
+{
+    if (gInstalled || gWindow) return;
+    CGRect bounds = UIScreen.mainScreen.bounds;
+    gWindow = [[UIWindow alloc] initWithFrame:bounds];
+    if (!gWindow) return;
+    gWindow.windowLevel = UU_WINDOW_LEVEL;
+    gWindow.backgroundColor = [UIColor clearColor];
+    gWindow.rootViewController = [[UIViewController alloc] init];
+    gWindow.rootViewController.view.backgroundColor = [UIColor clearColor];
+    gWindow.rootViewController.view.frame = bounds;
+    gWindow.tag = KXP_HUD_TAG;
+    gWindow.hidden = NO; // 不用 makeKeyAndVisible
+    gWindow.userInteractionEnabled = YES;
+
+    gDim = [[UIView alloc] initWithFrame:bounds];
+    gDim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+    gDim.hidden = YES;
+    [gWindow.rootViewController.view addSubview:gDim];
+
+    // AX L7 绘制宿主：覆盖全屏但默认 hidden，不吃触摸。
+    gDrawHost = [[UIView alloc] initWithFrame:bounds];
+    gDrawHost.backgroundColor = [UIColor clearColor];
+    gDrawHost.userInteractionEnabled = NO;
+    gDrawHost.hidden = YES;
+    [gWindow.rootViewController.view addSubview:gDrawHost];
+
+    gBallCenter = CGPointMake(20 + UU_BALL_SIZE/2.0, 100 + UU_BALL_SIZE/2.0);
+    gBall = [[KXPBallView alloc] initWithFrame:
+             CGRectMake(20, 100, UU_BALL_SIZE, UU_BALL_SIZE)];
+    [gWindow.rootViewController.view addSubview:gBall];
+
+    gPanel = [[KXPPanelView alloc] initWithFrame:CGRectMake(0, 0, 320, 230)];
+    gPanel.hidden = YES;
+    [gWindow.rootViewController.view addSubview:gPanel];
+
+    gFullGeometry = NO;
+    gInstalled = YES;
+    uu_lease_install();
+    NSLog(@"[UU-WIN] installed win=%p level=%.0f wild=yes autonomous=yes", gWindow, UU_WINDOW_LEVEL);
+}
+
+__attribute__((constructor))
+static void kxp_hud_load(void)
+{
+    @autoreleasepool {
+        NSString *mark = [NSString stringWithFormat:@"pid=%d uid=%d ts=%.0f\n",
+                          getpid(), getuid(), [NSDate date].timeIntervalSince1970];
+        [mark writeToFile:@"/tmp/hud_sb_loaded" atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @try {
+                kxp_install();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5*NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    @try { kxp_install(); } @catch (NSException *e) {
+                        NSLog(@"[UU-WIN] retry threw: %@", e);
+                    }
+                });
+            } @catch (NSException *e) {
+                NSLog(@"[UU-WIN] install threw: %@", e);
+            }
+        });
+    }
+}

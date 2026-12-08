@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Intersection of KXP/entitlements.plist with what
+  _re/demo_sign/prov.mobileprovision actually grants.
+
+  Use this set when signing for a NON-jailbroken device: every key here is
+  listed in the profile, so AMFI validates the signature. The privileged keys
+  KXP really wants (platform-application, no-sandbox, iokit-user-client-class,
+  mobileinstall SPI) are NOT granted by a developer profile -- carrying them
+  produces "The executable was signed with invalid entitlements" at install.
+  Those stages will fail at runtime instead, which is the correct trade.
+-->
+<plist version="1.0">
+<dict>
+	<key>application-identifier</key>
+	<string>BN9FBSM8L6.app.snowleopard6351.opal6411</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>BN9FBSM8L6</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>BN9FBSM8L6.*</string>
+	</array>
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+	<key>com.apple.developer.kernel.increased-debugging-memory-limit</key>
+	<true/>
+</dict>
+</plist>

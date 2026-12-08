@@ -1,0 +1,2 @@
+				C1A00000000000000000064 /* libxpf.dylib in Frameworks */,
+				C1A00000000000000000065 /* libgrabkernel2.dylib in Frameworks */

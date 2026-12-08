@@ -1,0 +1,36 @@
+import SwiftUI
+import Combine
+import UIKit
+
+@main
+struct UU加速器App: App {
+    init() {
+        UULOG(.info, "[UU-APP]", "boot")
+        // 音频 assertion 在加速链完成时启动（UUChainDriver.runChain），
+        // 避免未加速时常驻播放；Info.plist 已声明 UIBackgroundModes=audio。
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                    // 进后台：缩短远程调用下限到 500ms，并把上限收到 1.2s
+                    //（文档 §7.3 / §27A.6 6.6）。旧实现只写 UserDefaults，
+                    // RemoteCall 从不读取，等于没生效。
+                    AXOverlay.setRemoteTimeoutFloorMs(500)
+                    AXOverlay.setRemoteTimeoutCeilingMs(1200)
+                    UULOG(.info, "[UU-APP]", "phase=background")
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                    // 回前台：恢复 10s 下限；安装窗口内不要清掉 OverlayController
+                    // 设的 2.5s 上限，否则宿主失联又会退回逐个 10s 超时。
+                    AXOverlay.setRemoteTimeoutFloorMs(10000)
+                    let state = OverlayController.shared.state
+                    if state != .binding && state != .installing {
+                        AXOverlay.setRemoteTimeoutCeilingMs(0)
+                    }
+                    UULOG(.info, "[UU-APP]", "phase=active")
+                }
+        }
+    }
+}

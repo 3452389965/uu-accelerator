@@ -1,0 +1,71 @@
+//
+//  AXOverlay.h
+//  UU加速器
+//
+//  AX Pro Max 1.5.3 同款 HUD 载体：
+//    SpringBoard 进程内野生 UIWindow（initWithWindowScene: / tag 0x585850 /
+//    windowLevel 10000010.0）→ canvas + dim + host 面板 → secureTextEntry 护盾。
+//  所有对象都在 SpringBoard 堆里，App 只通过 RemoteCall 读写。
+//
+
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <mach/mach.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@interface AXOverlay : NSObject
+
+/// process 传 @"SpringBoard"。bypass 一般传 NO（AX 默认）。
+- (instancetype)initWithProcess:(NSString *)process
+                migFilterBypass:(BOOL)bypass;
+
+@property (nonatomic, readonly) BOOL ready;
+@property (nonatomic, readonly, copy) NSString *lastError;
+@property (nonatomic, readonly) pid_t remotePid;
+@property (nonatomic, readonly) uint64_t windowAddress;
+@property (nonatomic, readonly) uint64_t ballAddress;
+@property (nonatomic, readonly) uint64_t canvasAddress;
+@property (nonatomic, readonly) BOOL panelExpanded;
+/// 球心（屏幕坐标）。moveBubbleTo: 钳制后的真实值。
+@property (nonatomic, readonly) CGPoint bubbleCenter;
+
+/// 文档 §7.3 超时策略门面：Swift 不直接引用 lara 符号。
+/// 安装窗口内把 ceiling 收到 2500ms，宿主失联时快速失败；装完恢复 0（不限制）。
++ (void)setRemoteTimeoutFloorMs:(int)ms;
++ (void)setRemoteTimeoutCeilingMs:(int)ms;
+
+/// 通道健康度：最近一次远程调用是否超时。安装链每个阶段据此 fail-fast。
+@property (nonatomic, readonly) BOOL channelTimedOut;
+@property (nonatomic, readonly) int consecutiveTimeouts;
+- (void)resetChannelHealth;
+
+/// P3 通道探针：读 SpringBoard 地址空间。仅用于安装后的双向通道校验。
+- (uint64_t)remoteRead64:(uint64_t)address;
+
+/// AX L3：建野生 UIWindow。bubbleCenter 为屏幕坐标，level 传 10000010.0。
+/// 内部先按 tag 清理上一实例遗留窗口，再建 canvas/dim/host 与 60pt 球。
+- (BOOL)installWithBubbleCenter:(CGPoint)bubbleCenter level:(double)level;
+
+/// AX L4/L5：移动球心（屏幕坐标）。展开面板时忽略。
+- (BOOL)moveBubbleTo:(CGPoint)center;
+
+/// AX L9：compact ↔ full 几何切换（改 bounds/center，不改 frame）。
+/// 注意：ObjC 的 set<Name>: 形式被属性 setter 规则约束为 void 返回，
+/// 这里保留 BOOL 结果所以用 apply 前缀。
+- (BOOL)applyPanelExpanded:(BOOL)expanded;
+
+/// 30/20Hz 轮询：手势数组、面板点击、录屏捕获态。
+/// 必须在同一个串行队列调用，RemoteCall 内部锁会串行化。
+- (void)poll;
+
+/// 球点击 / 背板点击（面板展开时点空白关闭）。
+@property (nonatomic, copy, nullable) void (^tapHandler)(void);
+@property (nonatomic, copy, nullable) void (^panelTapHandler)(void);
+
+/// 必须最后调用；先拆窗口，再 destroyRemoteCall。
+- (int)destroy;
+
+@end
+
+NS_ASSUME_NONNULL_END

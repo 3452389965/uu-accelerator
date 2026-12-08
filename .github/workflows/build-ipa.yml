@@ -1,0 +1,119 @@
+name: Build UU加速器 IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    # macos-latest resolves to the arm64 image (macos-15). Its hosted pool is
+    # chronically oversubscribed: the job sits in "queued" for the full 15 min
+    # acquisition window and is then cancelled with
+    #   "The job was not acquired by Runner of type hosted even after multiple
+    #    attempts" / "Due to capacity constraints, jobs targeting macOS arm64
+    #    runners may experience longer queue times."
+    # Nothing here needs an arm64 host: build_kxp.sh cross-compiles with an
+    # explicit -arch arm64, and xcodebuild targets generic/platform=iOS. Pin the
+    # x64 image instead so the job actually gets a machine.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Static self-tests (KXP source)
+        run: |
+          set -e
+          python3 Kernel/Vendor/KXP/tools/kxp_static_test.py
+          python3 Kernel/Vendor/KXP/tools/proto_check.py
+          python3 Kernel/Vendor/KXP/tools/offset_sim.py
+          python3 Kernel/Vendor/KXP/tools/port_check.py
+          python3 Kernel/Vendor/KXP/tools/build_preflight.py
+
+      - name: Build KXP dylibs (required — fail loudly, never ship a stale dylib)
+        id: kxp
+        continue-on-error: false
+        run: |
+          chmod +x Kernel/scripts/build_kxp.sh
+          bash Kernel/scripts/build_kxp.sh
+
+      - name: Build unsigned app
+        run: |
+          xcodebuild -project "UU加速器.xcodeproj" \
+            -scheme "UU加速器" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -archivePath "$PWD/build/UU.xcarchive" \
+            clean archive
+
+      - name: Embed KXP dylibs into app bundle (fail if missing)
+        run: |
+          set -euo pipefail
+          APP="build/UU.xcarchive/Products/Applications/UU加速器.app"
+          mkdir -p "$APP/Frameworks"
+          test -f Kernel/build/kxp/libKXP.dylib || { echo "ERROR: libKXP.dylib missing — refusing to ship UI-only IPA"; exit 1; }
+          cp Kernel/build/kxp/libKXP.dylib "$APP/Frameworks/"
+          test -f Kernel/build/kxp/HUDSpringBoard.dylib || { echo "ERROR: HUDSpringBoard.dylib missing"; exit 1; }
+          cp Kernel/build/kxp/HUDSpringBoard.dylib "$APP/Frameworks/"
+          # 证明这是本次源码产出的 dylib，而不是残留旧件。
+          # 注意：不要用 `nm ... | grep -q`，grep -q 命中即关闭管道会让 nm 收到
+          # SIGPIPE（LLVM ERROR: Broken pipe），配合 pipefail 会把成功判成失败。
+          # 先落文件再匹配，避免管道提前退出。
+          SYMS="$(mktemp)"
+          nm -gU "$APP/Frameworks/libKXP.dylib" > "$SYMS" || true
+          if ! grep -q "kxp_task_port_for_pid" "$SYMS"; then
+            # 兜底：某些 nm 实现下 -gU 过滤不到，退化为仅取符号名
+            nm -gj "$APP/Frameworks/libKXP.dylib" > "$SYMS" || true
+          fi
+          echo "--- libKXP.dylib exported kxp_* symbols ---"
+          grep "kxp_" "$SYMS" || echo "(no kxp_* symbols found)"
+          grep -q "kxp_task_port_for_pid" "$SYMS" \
+            || { echo "ERROR: libKXP.dylib lacks kxp_task_port_for_pid — stale build"; rm -f "$SYMS"; exit 1; }
+          rm -f "$SYMS"
+          # 记录架构，确认与主程序一致（arm64）
+          echo "--- arch ---"
+          lipo -info "$APP/Frameworks/libKXP.dylib"
+          echo "embedded + verified libKXP.dylib / HUDSpringBoard.dylib"
+
+      - name: Ad-hoc sign app bundle (installable on device)
+        run: |
+          APP="build/UU.xcarchive/Products/Applications/UU加速器.app"
+          # dylibs first, then the main executable; ad-hoc identity "-"
+          find "$APP/Frameworks" -type f \( -name '*.dylib' -o -perm -u+x \) 2>/dev/null | while read -r f; do
+            codesign -f -s - "$f" || true
+          done
+          codesign -f -s - "$APP"
+          codesign -vvv --deep --strict "$APP" || true
+
+      - name: Package IPA (UTF-8 filenames)
+        run: |
+          # zip -qry writes raw UTF-8 bytes for the Chinese .app name but does
+          # NOT set ZIP general-purpose bit 11. Signing tools decode it as
+          # cp437 -> "UUσèáΘÇƒσÖ¿.app". Python zipfile sets 0x800 correctly.
+          mkdir -p build/Payload
+          cp -R "build/UU.xcarchive/Products/Applications/UU加速器.app" build/Payload/
+          python3 Kernel/tools/pack_ipa.py build "build/UU加速器.ipa" Payload
+          python3 - <<'PY'
+          import sys, zipfile
+          p = "build/UU加速器.ipa"
+          bad = []
+          with zipfile.ZipFile(p) as z:
+              for i in z.infolist():
+                  if not i.filename.isascii() and not (i.flag_bits & 0x800):
+                      bad.append(i.filename)
+          if bad:
+              sys.exit("UTF-8 flag missing: %r" % bad)
+          print("UTF-8 filename flags verified")
+          PY
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UU加速器-IPA
+          path: build/UU加速器.ipa
+          if-no-files-found: error

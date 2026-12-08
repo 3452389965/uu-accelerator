@@ -1,0 +1,42 @@
+name: Build KXP kernel backend
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: 'KXP runtime mode baked into Info.plist (probe/survive/danger/hudinject, empty = full chain)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  build-kxp:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Static self-tests (no Xcode required)
+        run: |
+          set -e
+          python3 Kernel/Vendor/KXP/tools/kxp_static_test.py
+          python3 Kernel/Vendor/KXP/tools/proto_check.py
+          python3 Kernel/Vendor/KXP/tools/offset_sim.py
+          python3 Kernel/Vendor/KXP/tools/port_check.py
+          python3 Kernel/Vendor/KXP/tools/build_preflight.py
+
+      - name: Compile KXP harness and dylibs
+        env:
+          KXP_RUN_MODE: ${{ github.event.inputs.run_mode || '' }}
+          KXP_BUNDLE_ID: ${{ github.event.inputs.run_mode == 'hudinject' && 'app.snowleopard6351.opal6411.kxptest' || 'app.snowleopard6351.opal6411' }}
+        run: |
+          chmod +x Kernel/scripts/build_kxp.sh
+          bash Kernel/scripts/build_kxp.sh
+
+      - name: Upload KXP backend
+        uses: actions/upload-artifact@v4
+        with:
+          name: KXP-backend
+          path: Kernel/build/kxp/
+          if-no-files-found: error
