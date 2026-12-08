@@ -18,6 +18,8 @@
 //   msgh_id=3  设置目标进程名：body 为以 0 结尾的 UTF-8 字符串（p_comm）
 //   msgh_id=4  设置绘制开关：body 一个 uint32（0=关 1=开）
 //   msgh_id=5  设置 UU 自身进程名：body 为以 0 结尾的 UTF-8 字符串（p_comm）
+//   msgh_id=6  下发绘制配置：body 为 uu_draw_cfg（13 个功能位 + 主题色 + 尺寸坐标），
+//              bit31 同时表示总开关，等价于 msgh_id=4
 //
 
 #import <UIKit/UIKit.h>
@@ -232,27 +234,208 @@ static int uu_kill_uu_app(void) {
 
 #pragma mark - AX L7 绘制层
 
-static UIColor *uu_draw_color(void) {
-    return [UIColor colorWithRed:0.07 green:0.85 blue:1.0 alpha:0.95]; // AX 默认描边青
+// 功能位定义与 App 侧 OverlayController.drawBits() 必须逐位一致。
+enum {
+    UUDrawBitMinimap          = 1u << 0,   // 小地图绘制
+    UUDrawBitMinimapHP        = 1u << 1,   // 小地图血量
+    UUDrawBitMinimapRecall    = 1u << 2,   // 小地图回城
+    UUDrawBitMinimapMonster   = 1u << 3,   // 小地图野怪
+    UUDrawBitMinimapLane      = 1u << 4,   // 小地图兵线
+    UUDrawBitSummoner         = 1u << 5,   // 召唤师技能
+    UUDrawBitWorldRay         = 1u << 6,   // 大地图射线
+    UUDrawBitWorldBox         = 1u << 7,   // 大地图方框
+    UUDrawBitWorldAvatar      = 1u << 8,   // 大地图头像
+    UUDrawBitExecute          = 1u << 9,   // 斩杀敌人
+    UUDrawBitSelfVisionLane   = 1u << 10,  // 自身视野暴露点(兵线)
+    UUDrawBitSelfVisionEnemy  = 1u << 11,  // 自身视野暴露点(敌人)
+    UUDrawBitMinimapEnemyVis  = 1u << 12,  // 小地图敌人视野
+    UUDrawBitEnabled          = 1u << 31,  // 总开关（等价 msgh_id=4 的 on）
+};
+
+#define UU_DRAW_MAGIC 0x55445243u  /* 'UDRC' */
+// 面板设计坐标系（与 OverlayController 的 W/H 一致），到屏幕按比例缩放。
+#define UU_DESIGN_W 557.0
+#define UU_DESIGN_H 360.0
+
+typedef struct {
+    uint32_t magic;
+    uint32_t bits;
+    uint32_t theme;
+    uint32_t reserved;
+    float r, g, b;
+    float mapSize, mapX, mapY;      // 设计坐标：地图边长 / 左上角
+    float skillSize, skillX, skillY;
+    float killX, killY;             // 设计坐标：斩杀点
+} uu_draw_cfg;
+
+static uu_draw_cfg gDrawCfg = {
+    UU_DRAW_MAGIC,
+    UUDrawBitMinimap | UUDrawBitMinimapHP | UUDrawBitMinimapRecall |
+    UUDrawBitMinimapMonster | UUDrawBitMinimapLane | UUDrawBitSummoner |
+    UUDrawBitWorldRay | UUDrawBitWorldAvatar,
+    0, 0,
+    0.07f, 0.85f, 1.0f,
+    124.0f, 42.0f, 42.0f,
+    22.0f, 246.0f, 36.0f,
+    0.0f, 0.0f
+};
+
+static UIColor *uu_draw_color(CGFloat alpha) {
+    return [UIColor colorWithRed:gDrawCfg.r green:gDrawCfg.g blue:gDrawCfg.b alpha:alpha];
 }
+
+// 设计坐标 → 屏幕坐标
+static CGPoint uu_ds(CGFloat x, CGFloat y, CGSize s) {
+    return CGPointMake(x / UU_DESIGN_W * s.width, y / UU_DESIGN_H * s.height);
+}
+static CGFloat uu_dw(CGFloat v, CGSize s) { return v / UU_DESIGN_W * s.width; }
+
+// 演示用实体采样点（归一化屏幕坐标）。
+// 真实坐标由内存读取层填入：AX 1.6.0 走 Mach 异常端口线程劫持远程调用取实体
+// （Qv8Kp2ZmR5: trojanMem / callThreadAddr / exceptionPort），拿到后替换本数组即可。
+static const CGPoint kEnemyUV[3]   = {{0.28, 0.42}, {0.62, 0.55}, {0.75, 0.30}};
+static const CGPoint kMonsterUV[2] = {{0.20, 0.70}, {0.80, 0.72}};
 
 static void uu_render_draw_frame(void)
 {
     if (!gDrawEnabled || !gRenderer || !gDrawHost) return;
-    [gRenderer beginFrame];
     CGSize s = gDrawHost.bounds.size;
-    // AX 同款起手演示：四角准星 + 中心十字 + 一条示意线。
-    // 真正的游戏坐标要由 App 通过 mach 消息喂进来；当前先画出可验证的 CA 命令链。
-    CGFloat m = 24.0, w = s.width, h = s.height;
-    UIColor *c = uu_draw_color();
-    [gRenderer addRect:CGRectMake(m, m, 60, 60) color:c rounding:2 flags:0 thickness:2];
-    [gRenderer addRect:CGRectMake(w-m-60, m, 60, 60) color:c rounding:2 flags:0 thickness:2];
-    [gRenderer addLineFrom:CGPointMake(w/2-14, h/2) to:CGPointMake(w/2+14, h/2)
-                     color:c thickness:1.5];
-    [gRenderer addLineFrom:CGPointMake(w/2, h/2-14) to:CGPointMake(w/2, h/2+14)
-                     color:c thickness:1.5];
-    [gRenderer addCircleAt:CGPointMake(w/2, h/2) radius:8 color:c filled:NO thickness:1.5];
-    [gRenderer addText:@"DRAW" position:CGPointMake(w/2, h/2+34) fontSize:12 color:c];
+    if (s.width < 1 || s.height < 1) return;   // 尚未布局完成，等下一次推送
+    [gRenderer beginFrame];
+
+    CGFloat w = s.width, h = s.height;
+    uint32_t bits = gDrawCfg.bits;
+    UIColor *c  = uu_draw_color(0.95);
+    UIColor *cd = uu_draw_color(0.45);
+    UIColor *warn = [UIColor colorWithRed:1.0 green:0.36 blue:0.30 alpha:0.95];
+
+    // ---------- 小地图 ----------
+    CGFloat ms = uu_dw(gDrawCfg.mapSize > 0 ? gDrawCfg.mapSize : 124, s);
+    CGPoint mo = uu_ds(gDrawCfg.mapX, gDrawCfg.mapY, s);
+    CGRect mr = CGRectMake(mo.x, mo.y, ms, ms);
+
+    if (bits & UUDrawBitMinimap) {
+        [gRenderer addRect:mr color:c rounding:4 flags:0 thickness:1.5];
+        for (int i = 1; i < 3; i++) {
+            CGFloat t = mr.origin.x + ms * i / 3.0;
+            CGFloat u = mr.origin.y + ms * i / 3.0;
+            [gRenderer addLineFrom:CGPointMake(t, mr.origin.y)
+                                to:CGPointMake(t, CGRectGetMaxY(mr))
+                             color:cd thickness:0.8];
+            [gRenderer addLineFrom:CGPointMake(mr.origin.x, u)
+                                to:CGPointMake(CGRectGetMaxX(mr), u)
+                             color:cd thickness:0.8];
+        }
+        // 对角线（地图主干道示意）
+        [gRenderer addLineFrom:CGPointMake(mr.origin.x, CGRectGetMaxY(mr))
+                            to:CGPointMake(CGRectGetMaxX(mr), mr.origin.y)
+                         color:cd thickness:1.0];
+    }
+
+    if (bits & UUDrawBitMinimapLane) {
+        [gRenderer addLineFrom:CGPointMake(mr.origin.x, CGRectGetMaxY(mr) - ms * 0.1)
+                            to:CGPointMake(CGRectGetMaxX(mr) - ms * 0.15, mr.origin.y)
+                         color:[UIColor colorWithRed:0.95 green:0.78 blue:0.30 alpha:0.85]
+                       thickness:2.0];
+    }
+
+    if (bits & UUDrawBitMinimapMonster) {
+        for (int i = 0; i < 2; i++) {
+            CGPoint p = CGPointMake(mr.origin.x + ms * kMonsterUV[i].x,
+                                    mr.origin.y + ms * kMonsterUV[i].y);
+            [gRenderer addCircleAt:p radius:ms * 0.035
+                             color:[UIColor colorWithRed:0.65 green:0.90 blue:0.45 alpha:0.9]
+                            filled:NO thickness:1.2];
+        }
+    }
+
+    if (bits & UUDrawBitMinimapEnemyVis) {
+        for (int i = 0; i < 3; i++) {
+            CGPoint p = CGPointMake(mr.origin.x + ms * kEnemyUV[i].x,
+                                    mr.origin.y + ms * kEnemyUV[i].y);
+            [gRenderer addArcAt:p radius:ms * 0.10 startAngle:0 endAngle:3.14159
+                          color:warn thickness:1.2];
+        }
+    }
+
+    if (bits & UUDrawBitMinimapRecall) {
+        CGPoint p = CGPointMake(mr.origin.x + ms * 0.5, mr.origin.y + ms * 0.5);
+        [gRenderer addArcAt:p radius:ms * 0.12 startAngle:-1.5708 endAngle:1.5708
+                      color:[UIColor colorWithRed:0.45 green:0.75 blue:1.0 alpha:0.95]
+                  thickness:2.0];
+    }
+
+    // 小地图上的敌人点 + 血条
+    for (int i = 0; i < 3; i++) {
+        CGPoint p = CGPointMake(mr.origin.x + ms * kEnemyUV[i].x,
+                                mr.origin.y + ms * kEnemyUV[i].y);
+        if (bits & UUDrawBitMinimap) {
+            [gRenderer addCircleAt:p radius:ms * 0.030 color:warn filled:YES thickness:0];
+        }
+        if (bits & UUDrawBitMinimapHP) {
+            CGFloat bw = ms * 0.16, bh = 2.5;
+            CGRect bg = CGRectMake(p.x - bw / 2, p.y - ms * 0.075, bw, bh);
+            [gRenderer addRect:bg color:[UIColor colorWithWhite:0.15 alpha:0.85]
+                      rounding:1 flags:1 thickness:0];
+            CGRect fg = CGRectMake(bg.origin.x, bg.origin.y, bw * (0.35 + 0.2 * i), bh);
+            [gRenderer addRect:fg color:[UIColor colorWithRed:0.35 green:0.95 blue:0.45 alpha:0.95]
+                      rounding:1 flags:1 thickness:0];
+        }
+    }
+
+    // ---------- 召唤师技能 ----------
+    if (bits & UUDrawBitSummoner) {
+        CGFloat r = uu_dw(gDrawCfg.skillSize, s) / 2.0;
+        CGPoint base = uu_ds(gDrawCfg.skillX, gDrawCfg.skillY, s);
+        for (int i = 0; i < 2; i++) {
+            CGPoint p = CGPointMake(base.x + i * (r * 2.4 + 8), base.y);
+            [gRenderer addCircleAt:p radius:r color:c filled:NO thickness:1.5];
+            [gRenderer addText:(i == 0 ? @"F" : @"S") position:p fontSize:r * 0.9 color:c];
+        }
+    }
+
+    // ---------- 大地图（屏幕空间） ----------
+    CGPoint center = CGPointMake(w / 2, h * 0.62);
+    for (int i = 0; i < 3; i++) {
+        CGPoint p = CGPointMake(w * kEnemyUV[i].x, h * kEnemyUV[i].y);
+        if (bits & UUDrawBitWorldRay) {
+            [gRenderer addLineFrom:center to:p color:cd thickness:1.0];
+        }
+        if (bits & UUDrawBitWorldBox) {
+            CGFloat bw = 46, bh = 92;
+            [gRenderer addRect:CGRectMake(p.x - bw / 2, p.y - bh / 2, bw, bh)
+                         color:warn rounding:3 flags:0 thickness:1.6];
+        }
+        if (bits & UUDrawBitWorldAvatar) {
+            [gRenderer addCircleAt:CGPointMake(p.x, p.y - 58) radius:14
+                             color:c filled:NO thickness:1.2];
+            [gRenderer addText:[NSString stringWithFormat:@"%d", i + 1]
+                      position:CGPointMake(p.x, p.y - 58) fontSize:11 color:c];
+        }
+    }
+
+    // ---------- 自身视野暴露点 ----------
+    CGPoint self = CGPointMake(w * 0.5, h * 0.80);
+    if (bits & UUDrawBitSelfVisionLane) {
+        [gRenderer addCircleAt:CGPointMake(self.x - 70, self.y + 26) radius:5
+                         color:[UIColor colorWithRed:0.95 green:0.78 blue:0.30 alpha:0.95]
+                        filled:YES thickness:0];
+    }
+    if (bits & UUDrawBitSelfVisionEnemy) {
+        [gRenderer addCircleAt:CGPointMake(self.x + 74, self.y + 26) radius:5
+                         color:warn filled:YES thickness:0];
+    }
+
+    // ---------- 斩杀敌人 ----------
+    if (bits & UUDrawBitExecute) {
+        CGPoint kp = uu_ds(gDrawCfg.killX, gDrawCfg.killY, s);
+        if (gDrawCfg.killX <= 0 && gDrawCfg.killY <= 0) kp = CGPointMake(w * 0.62, h * 0.55);
+        [gRenderer addRect:CGRectMake(kp.x - 26, kp.y - 52, 52, 104)
+                     color:warn rounding:2 flags:0 thickness:2.0];
+        [gRenderer addText:@"斩杀" position:CGPointMake(kp.x, kp.y - 62)
+                   fontSize:12 color:warn];
+    }
+
     [gRenderer endFrame];
 }
 
@@ -264,7 +447,8 @@ static void uu_set_draw_enabled(BOOL enabled)
     }
     gDrawHost.hidden = !enabled;
     if (enabled) uu_render_draw_frame();
-    NSLog(@"[UU-DRAW] enabled=%d renderer=%p", enabled ? 1 : 0, gRenderer);
+    NSLog(@"[UU-DRAW] enabled=%d renderer=%p bits=0x%08x",
+          enabled ? 1 : 0, gRenderer, gDrawCfg.bits);
 }
 
 // AX L8：过直播 —— secureTextEntry 让 UIScreen.isCaptured 在录屏/直播时翻转，
@@ -547,7 +731,21 @@ static void uu_lease_install(void)
             memcpy(&on, msg.body, sizeof(on));
             dispatch_async(dispatch_get_main_queue(), ^{ uu_set_draw_enabled(on != 0); });
         }
-        if (id == 0 || id == 1 || id == 3 || id == 4 || id == 5) {
+        if (id == 6) { // 绘制配置：13 个功能位 + 主题色 + 尺寸坐标
+            uu_draw_cfg cfg = {0};
+            memcpy(&cfg, msg.body, sizeof(cfg));
+            if (cfg.magic == UU_DRAW_MAGIC) {
+                BOOL on = (cfg.bits & UUDrawBitEnabled) != 0;
+                cfg.bits &= ~UUDrawBitEnabled;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    gDrawCfg = cfg;
+                    uu_set_draw_enabled(on);
+                });
+                NSLog(@"[UU-DRAW] cfg bits=0x%08x theme=%u map=%.0f@(%.0f,%.0f) on=%d",
+                      cfg.bits, cfg.theme, cfg.mapSize, cfg.mapX, cfg.mapY, on ? 1 : 0);
+            }
+        }
+        if (id == 0 || id == 1 || id == 3 || id == 4 || id == 5 || id == 6) {
             gLeaseDeadline = uu_now_ns() + 3ULL * NSEC_PER_SEC;
         }
     });

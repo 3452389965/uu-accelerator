@@ -49,6 +49,7 @@ final class OverlayController {
 
     // 只在 rcQueue 上访问
     private var _heartbeatTick = 0
+    private var _lastDrawBits: UInt32 = .max
     private var _lastToggleAt: TimeInterval = 0
     private var _panelDemoScheduled = false
 
@@ -282,6 +283,13 @@ final class OverlayController {
         _heartbeatTick += 1
         sendLease(id: 0)
 
+        // SpringBoard 重启后内存态会丢：位图变化立即补推，另外每 5 拍兜底重发一次。
+        let bits = drawBits()
+        if bits != _lastDrawBits || _heartbeatTick % 5 == 0 {
+            _lastDrawBits = bits
+            sendDrawConfig()
+        }
+
         // 看门狗不再走 SpringBoard 主 runloop（那条路要 NSInvocation + 主线程派发，
         // 在锁屏/转场时会拖死整条通道）。存活信号改由 lease 端口下发，
         // 窗口自愈由下一次 install 的 cleanupStaleWindows 兜底。
@@ -352,6 +360,89 @@ final class OverlayController {
         if kr != KERN_SUCCESS && kr != MACH_SEND_TIMED_OUT {
             UULOG(.warn, "[UU-LIFE]", "lease send id=%u failed kr=%d", id, kr)
         }
+    }
+
+    /// 带 body 的租约消息（msgh_id=6 绘制配置走这条）。
+    private func sendLeaseBody(id: UInt32, body: [UInt8]) {
+        overlayLock.lock()
+        let port = _leasePort
+        overlayLock.unlock()
+        guard port != kUUNullPort, !body.isEmpty else { return }
+
+        let headerSize = MemoryLayout<mach_msg_header_t>.size
+        let total = headerSize + body.count
+        var buf = [UInt8](repeating: 0, count: total)
+        buf.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let h = base.assumingMemoryBound(to: mach_msg_header_t.self)
+            h.pointee.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0)
+            h.pointee.msgh_remote_port = port
+            h.pointee.msgh_local_port = kUUNullPort
+            h.pointee.msgh_id = mach_msg_id_t(id)
+            h.pointee.msgh_size = mach_msg_size_t(total)
+            body.withUnsafeBytes { src in
+                if let sp = src.baseAddress {
+                    memcpy(base.advanced(by: headerSize), sp, body.count)
+                }
+            }
+        }
+        let kr: kern_return_t = buf.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return KERN_FAILURE }
+            let p = base.assumingMemoryBound(to: mach_msg_header_t.self)
+            return mach_msg(p, MACH_SEND_MSG | MACH_SEND_TIMEOUT, UInt32(total),
+                            0, kUUNullPort, 10, kUUNullPort)
+        }
+        if kr != KERN_SUCCESS && kr != MACH_SEND_TIMED_OUT {
+            UULOG(.warn, "[UU-DRAW]", "lease cfg send failed kr=%d", kr)
+        }
+    }
+
+    /// 面板 13 个绘制开关 → 位图。位序必须与 HUDSpringBoard.m 的 UUDrawBit* 一致。
+    private func drawBits() -> UInt32 {
+        let order: [(String, UInt32)] = [
+            ("小地图绘制", 1 << 0), ("小地图血量", 1 << 1), ("小地图回城", 1 << 2),
+            ("小地图野怪", 1 << 3), ("小地图兵线", 1 << 4), ("召唤师技能", 1 << 5),
+            ("大地图射线", 1 << 6), ("大地图方框", 1 << 7), ("大地图头像", 1 << 8),
+            ("斩杀敌人", 1 << 9),
+            ("自身视野暴露点(兵线)", 1 << 10), ("自身视野暴露点(敌人)", 1 << 11),
+            ("小地图敌人视野", 1 << 12),
+        ]
+        var bits: UInt32 = 0
+        for (name, bit) in order where toggles[name] == true { bits |= bit }
+        if bits != 0 { bits |= (1 << 31) }   // 有任一功能即开总开关
+        return bits
+    }
+
+    /// 下发绘制配置到 SpringBoard（msgh_id=6，body 为 60 字节 uu_draw_cfg）。
+    func sendDrawConfig() {
+        var r: CGFloat = 0.07, g: CGFloat = 0.85, b: CGFloat = 1.0, a: CGFloat = 1
+        accent.getRed(&r, green: &g, blue: &b, alpha: &a)
+
+        var body = [UInt8](repeating: 0, count: 60)
+        func put32(_ v: UInt32, _ o: Int) {
+            body[o] = UInt8(v & 0xFF); body[o+1] = UInt8((v >> 8) & 0xFF)
+            body[o+2] = UInt8((v >> 16) & 0xFF); body[o+3] = UInt8((v >> 24) & 0xFF)
+        }
+        func putF(_ v: Float, _ o: Int) { put32(v.bitPattern, o) }
+
+        let bits = drawBits()
+        put32(0x5544_5243, 0)                 // 'UDRC'
+        put32(bits, 4)
+        put32(UInt32(max(0, themeIndex)), 8)
+        put32(0, 12)
+        putF(Float(r), 16); putF(Float(g), 20); putF(Float(b), 24)
+        putF(Float(values["地图大小"] ?? 124), 28)
+        putF(Float(values["地图位置"] ?? 42), 32)
+        putF(Float(values["地图位置"] ?? 42), 36)
+        putF(Float(values["技能大小"] ?? 22), 40)
+        putF(Float(values["技能位置 X"] ?? 246), 44)
+        putF(Float(values["技能位置 Y"] ?? 36), 48)
+        putF(Float(killPoint?.x ?? 0), 52)
+        putF(Float(killPoint?.y ?? 0), 56)
+
+        sendLeaseBody(id: 6, body: body)
+        _lastDrawBits = bits
+        UULOG(.info, "[UU-DRAW]", "push cfg bits=0x%08x theme=%d", bits, themeIndex)
     }
 
     /// 自治模式 teardown：只发 lease id=2 让 SpringBoard 摘窗，
@@ -805,6 +896,7 @@ final class UUControlPanel {
             pickMode = false
             killPoint = CGPoint(x: p.x.rounded(), y: p.y.rounded())
             UULOG(.info, "[UU-PANEL]", "kill point set %.0f,%.0f", p.x, p.y)
+            sendDrawConfig()
             return .pickPoint
         }
         let h = hit(p)
@@ -820,12 +912,14 @@ final class UUControlPanel {
                 UULOG(.info, "[UU-PANEL]", "follow app = %d", followsApp ? 1 : 0)
             }
             UULOG(.info, "[UU-PANEL]", "toggle %@ = %d", key, toggles[key] == true ? 1 : 0)
+            sendDrawConfig()
         case .tab(let i):
             guard advTab != i else { return .none }
             advTab = i
         case .theme(let i):
             themeIndex = i
             UULOG(.info, "[UU-PANEL]", "theme index=%d", i)
+            sendDrawConfig()
         case .pickPoint:
             pickMode = true
             UULOG(.info, "[UU-PANEL]", "pick point armed")
@@ -834,6 +928,7 @@ final class UUControlPanel {
             let nv = (ratio * valueSpan(key)).rounded()
             values[key] = nv
             UULOG(.info, "[UU-PANEL]", "slider %@ %.2f -> %.0f (old %.0f)", key, ratio, nv, old)
+            sendDrawConfig()
         case .capture:
             captureOff.toggle()
             UULOG(.info, "[UU-PANEL]", "capture off=%d", captureOff ? 1 : 0)
