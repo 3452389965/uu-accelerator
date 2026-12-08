@@ -592,6 +592,7 @@ static const uint64_t  kAXIconScratch = 0x3500;
 /// interfaceOrientation 的枚举约定（landscapeLeft/Right 的语义极易搞反）。
 /// 实测失败再退回枚举查表：3=landscapeLeft 需 -90°，4=landscapeRight 需 +90°。
 - (CGFloat)hudCounterRotation {
+    int64_t o = -1;
     if (_win && _screen) {
         uint64_t world = [self msg:_screen sel:"coordinateSpace" a0:0 a1:0 a2:0 a3:0];
         CGPoint p0 = CGPointZero, p1 = CGPointZero;
@@ -603,6 +604,18 @@ static const uint64_t  kAXIconScratch = 0x3500;
             CGFloat a = -atan2(dy, dx);
             while (a > M_PI)  a -= 2 * M_PI;
             while (a < -M_PI) a += 2 * M_PI;
+            // 探针给 0 但界面是横屏 = UIScreen.coordinateSpace 没跟着界面转，
+            // 这条数据不可信，退回 interfaceOrientation 查表。
+            if (fabs(a) < 0.01) {
+                uint64_t scene = [self msg:_win sel:"windowScene" a0:0 a1:0 a2:0 a3:0];
+                if (scene) o = (int64_t)[self msg:scene sel:"interfaceOrientation" a0:0 a1:0 a2:0 a3:0];
+                if (o == 3 || o == 4) {
+                    CGFloat f = (o == 3) ? -M_PI_2 : M_PI_2;
+                    AXBridgeLog(@"[UU-WIN]", @"rotation probe=0 but orientation=%lld -> fallback %.3f",
+                                o, f);
+                    return f;
+                }
+            }
             static CGFloat sLastProbe = 999.0;
             if (fabs(a - sLastProbe) > 0.01) {
                 sLastProbe = a;
@@ -614,7 +627,7 @@ static const uint64_t  kAXIconScratch = 0x3500;
         AXBridgeLog(@"[UU-WIN]", @"rotation probe failed ok0=%d ok1=%d p0=(%.1f,%.1f) p1=(%.1f,%.1f)",
                     ok0, ok1, p0.x, p0.y, p1.x, p1.y);
     }
-    int64_t o = 1;
+    o = 1;
     if (_win) {
         uint64_t scene = [self msg:_win sel:"windowScene" a0:0 a1:0 a2:0 a3:0];
         if (scene) {
@@ -1170,6 +1183,11 @@ static const uint64_t  kAXIconScratch = 0x3500;
     if (expanded) {
         // 先立旗，再动窗口（AX §2.9）：避免 30ms tick 把展开误判为抬手。
         self.panelExpanded = YES;
+
+        // 每次展开重算一次反向角：横竖屏切换后球/面板要跟着回正。
+        _hudRotation = [self hudCounterRotation];
+        [self setAffine:CGAffineTransformMakeRotation(_hudRotation)
+                     on:_ball selector:"setTransform:"];
 
         CGRect b = CGRectMake(-(_center.x - kAXHUDBubbleSide / 2.0),
                               -(_center.y - kAXHUDBubbleSide / 2.0),
