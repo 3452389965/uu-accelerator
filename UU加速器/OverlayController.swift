@@ -596,6 +596,7 @@ final class UUControlPanel {
         case tab(Int)
         case slider(String, CGFloat)
         case theme(Int)
+        case pickPoint
         case capture
         case exit
         case none
@@ -605,6 +606,8 @@ final class UUControlPanel {
     private(set) var advTab = 0
     private(set) var themeIndex = 0
     private(set) var captureOff = true
+    private(set) var pickMode = false
+    private(set) var killPoint: CGPoint?
 
     private(set) var toggles: [String: Bool] = [
         "小地图绘制": true, "小地图血量": true, "小地图回城": true,
@@ -625,17 +628,36 @@ final class UUControlPanel {
     private let sliderNames = ["技能大小", "技能位置 X", "技能位置 Y", "地图大小", "地图位置"]
     private let themeNames = ["蓝", "紫", "青", "绿", "橙", "红", "粉"]
 
+    // 版面常量（按 AX 1.6.0 截图同比例换算到 557x360）
+    private let W: CGFloat = 557
+    private let H: CGFloat = 360
+    private let sideW: CGFloat = 120
+    private let cx: CGFloat = 132
+    private let cw: CGFloat = 413
+    private let barY: CGFloat = 334
+
     // 配色（与 AX 1.6.0 截图取色一致）
     private let cBg = UIColor(red: 0.051, green: 0.051, blue: 0.071, alpha: 1)
     private let cSide = UIColor(red: 0.063, green: 0.063, blue: 0.094, alpha: 1)
     private let cCard = UIColor(red: 0.086, green: 0.086, blue: 0.122, alpha: 1)
     private let cCardBd = UIColor(red: 0.165, green: 0.165, blue: 0.227, alpha: 1)
+    private let cBorder = UIColor(red: 0.227, green: 0.227, blue: 0.306, alpha: 1)
     private let cPill = UIColor(red: 0.118, green: 0.102, blue: 0.173, alpha: 1)
     private let cPillBd = UIColor(red: 0.376, green: 0.282, blue: 0.784, alpha: 1)
     private let cText = UIColor(red: 0.910, green: 0.910, blue: 0.949, alpha: 1)
     private let cSub = UIColor(red: 0.588, green: 0.588, blue: 0.667, alpha: 1)
+    private let cFaint = UIColor(red: 0.431, green: 0.431, blue: 0.510, alpha: 1)
     private let cAcc = UIColor(red: 0.486, green: 0.361, blue: 1.0, alpha: 1)
+    private let cNavOn = UIColor(red: 0.227, green: 0.165, blue: 0.470, alpha: 1)
     private let cRed = UIColor(red: 1.0, green: 0.302, blue: 0.416, alpha: 1)
+    private let cRedBd = UIColor(red: 0.431, green: 0.235, blue: 0.275, alpha: 1)
+    private let cTab = UIColor(red: 0.102, green: 0.102, blue: 0.141, alpha: 1)
+    private let cBtn = UIColor(red: 0.133, green: 0.133, blue: 0.180, alpha: 1)
+    private let cBtnBd = UIColor(red: 0.275, green: 0.275, blue: 0.361, alpha: 1)
+    private let cExitBg = UIColor(red: 0.157, green: 0.071, blue: 0.102, alpha: 1)
+    private let cExitBd = UIColor(red: 0.471, green: 0.157, blue: 0.235, alpha: 1)
+    private let cField = UIColor(red: 0.094, green: 0.094, blue: 0.133, alpha: 1)
+    private let cFieldBd = UIColor(red: 0.235, green: 0.235, blue: 0.306, alpha: 1)
     private let themeColors: [UIColor] = [
         UIColor(red: 0.235, green: 0.470, blue: 1.0, alpha: 1),
         UIColor(red: 0.549, green: 0.353, blue: 1.0, alpha: 1),
@@ -650,6 +672,13 @@ final class UUControlPanel {
 
     /// 返回本次命中的控件；调用方按 .exit / .capture 做副作用，其余按需重绘。
     func handleTap(_ p: CGPoint) -> Hit {
+        // 设置坐标：进入拾取态后，下一次点击落在面板任意位置即记录。
+        if pickMode {
+            pickMode = false
+            killPoint = CGPoint(x: p.x.rounded(), y: p.y.rounded())
+            UULOG(.info, "[UU-PANEL]", "kill point set %.0f,%.0f", p.x, p.y)
+            return .pickPoint
+        }
         let h = hit(p)
         switch h {
         case .nav(let target):
@@ -664,10 +693,12 @@ final class UUControlPanel {
             advTab = i
         case .theme(let i):
             themeIndex = i
+        case .pickPoint:
+            pickMode = true
+            UULOG(.info, "[UU-PANEL]", "pick point armed")
         case .slider(let key, let ratio):
             guard let old = values[key] else { return .none }
-            let span: CGFloat = key.hasPrefix("技能位置") ? 400 : (key == "地图大小" ? 200 : 60)
-            let nv = (ratio * span).rounded()
+            let nv = (ratio * valueSpan(key)).rounded()
             values[key] = nv
             UULOG(.info, "[UU-PANEL]", "slider %@ %.2f -> %.0f (old %.0f)", key, ratio, nv, old)
         case .capture:
@@ -682,45 +713,54 @@ final class UUControlPanel {
     private func hit(_ p: CGPoint) -> Hit {
         // 侧栏
         for i in 0..<navNames.count {
-            let y = 78 + CGFloat(i) * 38
-            if CGRect(x: 8, y: y, width: 90, height: 30).contains(p) {
+            let y = 69 + CGFloat(i) * 43
+            if CGRect(x: 8, y: y, width: 104, height: 32).contains(p) {
                 return .nav(Page(rawValue: i) ?? .draw)
             }
         }
         // 底栏
-        if CGRect(x: 390, y: 322, width: 90, height: 28).contains(p) { return .capture }
-        if CGRect(x: 488, y: 322, width: 58, height: 28).contains(p) { return .exit }
+        if CGRect(x: 398, y: 337, width: 88, height: 20).contains(p) { return .capture }
+        if CGRect(x: 494, y: 337, width: 51, height: 20).contains(p) { return .exit }
 
         switch page {
         case .draw:
-            if let k = pillHit(p, names: section1, y0: 44) { return .toggle(k) }
-            if let k = pillHit(p, names: section2, y0: 220) { return .toggle(k) }
+            if let k = pillHit(p, names: section1, y0: 46) { return .toggle(k) }
+            if let k = pillHit(p, names: section2, y0: 210) { return .toggle(k) }
         case .advanced:
-            if CGRect(x: 116, y: 12, width: 214, height: 32).contains(p) { return .tab(0) }
-            if CGRect(x: 332, y: 12, width: 214, height: 32).contains(p) { return .tab(1) }
-            if CGRect(x: 128, y: 70, width: 400, height: 34).contains(p) { return .toggle("斩杀敌人") }
-            if CGRect(x: 150, y: 176, width: 140, height: 28).contains(p) { return .tab(2) }
+            if CGRect(x: cx, y: 12, width: 204, height: 32).contains(p) { return .tab(0) }
+            if CGRect(x: cx + 209, y: 12, width: 204, height: 32).contains(p) { return .tab(1) }
+            if advTab == 0 {
+                if CGRect(x: cx, y: 56, width: cw, height: 64).contains(p) { return .toggle("斩杀敌人") }
+                if CGRect(x: 156, y: 180, width: 132, height: 24).contains(p) { return .pickPoint }
+            } else {
+                let names = ["自身视野暴露点(兵线)", "自身视野暴露点(敌人)"]
+                for (i, n) in names.enumerated() {
+                    let x = cx + CGFloat(i) * 213
+                    if CGRect(x: x, y: 56, width: 200, height: 76).contains(p) { return .toggle(n) }
+                }
+                if CGRect(x: cx, y: 144, width: cw, height: 80).contains(p) { return .toggle("小地图敌人视野") }
+            }
         case .settings:
             for (i, name) in sliderNames.enumerated() {
-                let y = 18 + CGFloat(i) * 58
-                if CGRect(x: 128, y: y + 26, width: 362, height: 16).contains(p) {
-                    return .slider(name, max(0, min(1, (p.x - 128) / 362)))
+                let y = 12 + CGFloat(i) * 62
+                if CGRect(x: 144, y: y + 32, width: 340, height: 18).contains(p) {
+                    return .slider(name, max(0, min(1, (p.x - 144) / 340)))
                 }
             }
         case .theme:
             for i in 0..<themeNames.count {
-                let x = 128 + CGFloat(i % 4) * 100
-                let y = 40 + CGFloat(i / 4) * 34
-                if CGRect(x: x, y: y, width: 88, height: 28).contains(p) {
+                let x = 144 + CGFloat(i % 4) * 96
+                let y = 44 + CGFloat(i / 4) * 34
+                if CGRect(x: x, y: y, width: 84, height: 26).contains(p) {
                     return .theme(i)
                 }
             }
             let rows: [(String, CGFloat)] = [("色相", 120), ("饱和度", 166), ("亮度", 212)]
-            for (name, y) in rows where CGRect(x: 128, y: y + 22, width: 372, height: 16).contains(p) {
-                return .slider(name, max(0, min(1, (p.x - 128) / 372)))
+            for (name, y) in rows where CGRect(x: 144, y: y + 22, width: 352, height: 16).contains(p) {
+                return .slider(name, max(0, min(1, (p.x - 144) / 352)))
             }
         case .about:
-            if CGRect(x: 128, y: 128, width: 140, height: 28).contains(p) { return .tab(3) }
+            if CGRect(x: 144, y: 128, width: 140, height: 26).contains(p) { return .tab(3) }
         }
         return .none
     }
@@ -728,7 +768,8 @@ final class UUControlPanel {
     private func pillHit(_ p: CGPoint, names: [String], y0: CGFloat) -> String? {
         for (i, name) in names.enumerated() {
             let col = i % 2, row = i / 2
-            let r = CGRect(x: 128 + CGFloat(col) * 212, y: y0 + CGFloat(row) * 34, width: 200, height: 28)
+            let r = CGRect(x: 144 + CGFloat(col) * 199, y: y0 + CGFloat(row) * 32,
+                           width: 190, height: 26)
             if r.contains(p) { return name }
         }
         return nil
@@ -748,49 +789,61 @@ final class UUControlPanel {
     }
 
     private func draw(in cg: CGContext) {
-        let W: CGFloat = 557, H: CGFloat = 360
         cg.setShouldAntialias(true)
 
         // 外框
         fill(cg, CGRect(x: 0, y: 0, width: W, height: H), radius: 14, color: cBg)
-        stroke(cg, CGRect(x: 0.5, y: 0.5, width: W - 1, height: H - 1), radius: 14, color: UIColor(red: 0.227, green: 0.227, blue: 0.306, alpha: 1))
+        stroke(cg, CGRect(x: 0.5, y: 0.5, width: W - 1, height: H - 1), radius: 14, color: cBorder)
 
-        // 侧栏
-        let side = UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: 106, height: H), byRoundingCorners: [.topLeft, .bottomLeft], cornerRadii: CGSize(width: 14, height: 14))
-        cSide.setFill(); side.fill()
+        // 侧栏（左圆角）
+        let side = UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: sideW, height: H),
+                                byRoundingCorners: [.topLeft, .bottomLeft],
+                                cornerRadii: CGSize(width: 14, height: 14))
+        cSide.setFill()
+        side.fill()
 
         // logo
-        fill(cg, CGRect(x: 14, y: 14, width: 40, height: 40), radius: 10, color: cAcc)
-        text(cg, "UU", CGPoint(x: 34, y: 34), 13, .white, bold: true, center: true)
-        text(cg, "UU 加速器", CGPoint(x: 62, y: 16), 11, cText, bold: true)
-        text(cg, "CONTROL", CGPoint(x: 62, y: 33), 7, cSub)
+        fill(cg, CGRect(x: 12, y: 12, width: 44, height: 44), radius: 11, color: cAcc)
+        text(cg, "UU", CGPoint(x: 34, y: 34), 14, .white, bold: true, center: true, centerY: true)
+        text(cg, "UU 加速器", CGPoint(x: 64, y: 17), 11, cText, bold: true)
+        text(cg, "CONTROL", CGPoint(x: 64, y: 35), 7, cSub)
 
         // 导航
         for (i, name) in navNames.enumerated() {
-            let y = 78 + CGFloat(i) * 38
+            let y = 69 + CGFloat(i) * 43
             let on = i == page.rawValue
             if on {
-                fill(cg, CGRect(x: 8, y: y, width: 90, height: 30), radius: 8, color: UIColor(red: 0.227, green: 0.165, blue: 0.470, alpha: 1))
-                stroke(cg, CGRect(x: 8.5, y: y + 0.5, width: 89, height: 29), radius: 8, color: cPillBd)
-                fill(cg, CGRect(x: 8, y: y + 6, width: 3, height: 18), radius: 1.5, color: cAcc)
+                fill(cg, CGRect(x: 8, y: y, width: 104, height: 32), radius: 8, color: cNavOn)
+                stroke(cg, CGRect(x: 8.5, y: y + 0.5, width: 103, height: 31), radius: 8, color: cPillBd)
+                fill(cg, CGRect(x: 8, y: y + 7, width: 3, height: 18), radius: 1.5, color: cAcc)
             }
-            text(cg, name, CGPoint(x: 26, y: y + 15), 9.5, on ? cText : cSub, bold: on, centerY: true)
+            fill(cg, CGRect(x: 14, y: y + 4, width: 24, height: 24), radius: 7,
+                 color: on ? cNavOn : cCard)
+            stroke(cg, CGRect(x: 14.5, y: y + 4.5, width: 23, height: 23), radius: 7,
+                   color: on ? cPillBd : cCardBd)
+            navIcon(cg, i, 20, y + 16, on ? cText : cSub)
+            text(cg, name, CGPoint(x: 46, y: y + 16), 9.5, on ? cText : cSub,
+                 bold: on, centerY: true)
         }
-        text(cg, "VERSION 1.6.0", CGPoint(x: 14, y: 330), 7, UIColor(red: 0.431, green: 0.431, blue: 0.510, alpha: 1))
+        text(cg, "VERSION 1.6.0", CGPoint(x: 14, y: 340), 7, cFaint)
 
-        // 底栏
-        cg.setFillColor(UIColor(red: 0.063, green: 0.063, blue: 0.094, alpha: 1).cgColor)
-        cg.fill(CGRect(x: 0, y: 312, width: W, height: H - 312))
-        cg.setStrokeColor(UIColor(red: 0.157, green: 0.157, blue: 0.220, alpha: 1).cgColor)
+        // 底栏（只在内容区，侧栏贯通到底）
+        cg.setFillColor(cSide.cgColor)
+        cg.fill(CGRect(x: sideW, y: barY, width: W - sideW, height: H - barY))
+        cg.setStrokeColor(cBorder.cgColor)
         cg.setLineWidth(0.5)
-        cg.move(to: CGPoint(x: 0, y: 312)); cg.addLine(to: CGPoint(x: W, y: 312)); cg.strokePath()
-        text(cg, "UU 加速器 · CONTROL PANEL", CGPoint(x: 14, y: 336), 7.5, cSub, centerY: true)
-        fill(cg, CGRect(x: 390, y: 322, width: 90, height: 28), radius: 6, color: UIColor(red: 0.133, green: 0.133, blue: 0.180, alpha: 1))
-        stroke(cg, CGRect(x: 390.5, y: 322.5, width: 89, height: 27), radius: 6, color: UIColor(red: 0.275, green: 0.275, blue: 0.361, alpha: 1))
-        text(cg, captureOff ? "过直播-关" : "过直播-开", CGPoint(x: 435, y: 336), 9, cText, center: true, centerY: true)
-        fill(cg, CGRect(x: 488, y: 322, width: 58, height: 28), radius: 6, color: UIColor(red: 0.157, green: 0.071, blue: 0.102, alpha: 1))
-        stroke(cg, CGRect(x: 488.5, y: 322.5, width: 57, height: 27), radius: 6, color: UIColor(red: 0.471, green: 0.157, blue: 0.235, alpha: 1))
-        text(cg, "退出 HUD", CGPoint(x: 517, y: 336), 9, cRed, center: true, centerY: true)
+        cg.move(to: CGPoint(x: sideW, y: barY))
+        cg.addLine(to: CGPoint(x: W, y: barY))
+        cg.strokePath()
+
+        text(cg, "UU 加速器 · CONTROL PANEL", CGPoint(x: cx, y: 347), 7.5, cSub, centerY: true)
+        fill(cg, CGRect(x: 398, y: 337, width: 88, height: 20), radius: 5, color: cBtn)
+        stroke(cg, CGRect(x: 398.5, y: 337.5, width: 87, height: 19), radius: 5, color: cBtnBd)
+        text(cg, captureOff ? "过直播-关" : "过直播-开",
+             CGPoint(x: 442, y: 347), 8, cText, center: true, centerY: true)
+        fill(cg, CGRect(x: 494, y: 337, width: 51, height: 20), radius: 5, color: cExitBg)
+        stroke(cg, CGRect(x: 494.5, y: 337.5, width: 50, height: 19), radius: 5, color: cExitBd)
+        text(cg, "退出 HUD", CGPoint(x: 519.5, y: 347), 8, cRed, center: true, centerY: true)
 
         switch page {
         case .draw:     drawDrawPage(cg)
@@ -802,122 +855,151 @@ final class UUControlPanel {
     }
 
     private func drawDrawPage(_ cg: CGContext) {
-        section(cg, CGRect(x: 116, y: 12, width: 430, height: 164), "小地图")
+        section(cg, CGRect(x: cx, y: 12, width: cw, height: 152), "小地图")
         for (i, name) in section1.enumerated() {
-            pill(cg, 128 + CGFloat(i % 2) * 212, 44 + CGFloat(i / 2) * 34, name)
+            pill(cg, 144 + CGFloat(i % 2) * 199, 46 + CGFloat(i / 2) * 32, name)
         }
-        section(cg, CGRect(x: 116, y: 188, width: 430, height: 112), "大地图 / 其它")
+        section(cg, CGRect(x: cx, y: 176, width: cw, height: 124), "大地图 / 其它")
         for (i, name) in section2.enumerated() {
-            pill(cg, 128 + CGFloat(i % 2) * 212, 220 + CGFloat(i / 2) * 34, name)
+            pill(cg, 144 + CGFloat(i % 2) * 199, 210 + CGFloat(i / 2) * 32, name)
         }
     }
 
     private func drawAdvancedPage(_ cg: CGContext) {
         let tabs = ["自动功能", "人物视野"]
         for i in 0..<2 {
-            let x = 116 + CGFloat(i) * 216
-            fill(cg, CGRect(x: x, y: 12, width: 214, height: 32), radius: 8, color: advTab == i ? cAcc : UIColor(red: 0.102, green: 0.102, blue: 0.141, alpha: 1))
-            if advTab != i { stroke(cg, CGRect(x: x + 0.5, y: 12.5, width: 213, height: 31), radius: 8, color: UIColor(red: 0.196, green: 0.196, blue: 0.259, alpha: 1)) }
-            text(cg, tabs[i], CGPoint(x: x + 107, y: 28), 9.5, advTab == i ? .white : cSub, bold: advTab == i, center: true, centerY: true)
-        }
-        if advTab == 0 {
-            fill(cg, CGRect(x: 116, y: 56, width: 430, height: 60), radius: 10, color: cCard)
-            stroke(cg, CGRect(x: 116.5, y: 56.5, width: 429, height: 59), radius: 10, color: UIColor(red: 0.431, green: 0.235, blue: 0.275, alpha: 1))
-            checkbox(cg, CGPoint(x: 128, y: 70), toggles["斩杀敌人"] == true)
-            text(cg, "斩杀敌人", CGPoint(x: 150, y: 70), 10, cText, bold: true)
-            text(cg, "精准自动计算血量并给敌人最终一击", CGPoint(x: 150, y: 88), 8, cSub)
-            fill(cg, CGRect(x: 116, y: 128, width: 430, height: 92), radius: 10, color: cCard)
-            stroke(cg, CGRect(x: 116.5, y: 128.5, width: 429, height: 91), radius: 10, color: cCardBd)
-            text(cg, "斩杀坐标设置", CGPoint(x: 150, y: 142), 10, cText, bold: true)
-            text(cg, "点击屏幕记录终结位置", CGPoint(x: 150, y: 160), 8, cSub)
-            fill(cg, CGRect(x: 150, y: 176, width: 140, height: 28), radius: 7, color: cAcc)
-            text(cg, "设置坐标", CGPoint(x: 220, y: 190), 9, .white, bold: true, center: true, centerY: true)
-            fill(cg, CGRect(x: 296, y: 176, width: 234, height: 28), radius: 7, color: UIColor(red: 0.094, green: 0.094, blue: 0.133, alpha: 1))
-            stroke(cg, CGRect(x: 296.5, y: 176.5, width: 233, height: 27), radius: 7, color: UIColor(red: 0.235, green: 0.235, blue: 0.306, alpha: 1))
-            text(cg, "未设置", CGPoint(x: 413, y: 190), 9, cSub, center: true, centerY: true)
-        } else {
-            let items = ["自身视野暴露点(兵线)", "自身视野暴露点(敌人)"]
-            for (i, name) in items.enumerated() {
-                let x = 128 + CGFloat(i) * 216
-                fill(cg, CGRect(x: x, y: 60, width: 200, height: 44), radius: 8, color: cCard)
-                stroke(cg, CGRect(x: x + 0.5, y: 60.5, width: 199, height: 43), radius: 8, color: cCardBd)
-                checkbox(cg, CGPoint(x: x + 10, y: 72), toggles[name] == true)
-                text(cg, name, CGPoint(x: x + 32, y: 72), 9, cText)
+            let x = cx + CGFloat(i) * 209
+            fill(cg, CGRect(x: x, y: 12, width: 204, height: 32), radius: 8,
+                 color: advTab == i ? cAcc : cTab)
+            if advTab != i {
+                stroke(cg, CGRect(x: x + 0.5, y: 12.5, width: 203, height: 31), radius: 8, color: cCardBd)
             }
-            fill(cg, CGRect(x: 116, y: 128, width: 430, height: 92), radius: 10, color: cCard)
-            stroke(cg, CGRect(x: 116.5, y: 128.5, width: 429, height: 91), radius: 10, color: cCardBd)
-            checkbox(cg, CGPoint(x: 128, y: 142), toggles["小地图敌人视野"] == true)
-            text(cg, "小地图敌人视野", CGPoint(x: 150, y: 142), 10, cText, bold: true)
-            text(cg, "头像亮表示暴露视野，头像暗表示处于视野盲区", CGPoint(x: 150, y: 168), 8, cSub)
+            text(cg, tabs[i], CGPoint(x: x + 102, y: 28), 9.5,
+                 advTab == i ? .white : cSub, bold: advTab == i, center: true, centerY: true)
+        }
+
+        if advTab == 0 {
+            fill(cg, CGRect(x: cx, y: 56, width: cw, height: 64), radius: 10, color: cCard)
+            stroke(cg, CGRect(x: cx + 0.5, y: 56.5, width: cw - 1, height: 63), radius: 10, color: cRedBd)
+            checkbox(cg, CGPoint(x: 146, y: 72), toggles["斩杀敌人"] == true)
+            text(cg, "斩杀敌人", CGPoint(x: 168, y: 72), 10, cText, bold: true)
+            text(cg, "精准自动计算血量并给敌人最终一击", CGPoint(x: 168, y: 92), 8, cSub)
+
+            fill(cg, CGRect(x: cx, y: 132, width: cw, height: 100), radius: 10, color: cCard)
+            stroke(cg, CGRect(x: cx + 0.5, y: 132.5, width: cw - 1, height: 99), radius: 10, color: cCardBd)
+            fill(cg, CGRect(x: cx + 10, y: 146, width: 3, height: 18), radius: 1.5, color: cAcc)
+            text(cg, "斩杀坐标设置", CGPoint(x: 168, y: 144), 10, cText, bold: true)
+            text(cg, "点击屏幕记录终结位置", CGPoint(x: 168, y: 162), 8, cSub)
+            fill(cg, CGRect(x: 156, y: 180, width: 132, height: 24), radius: 6,
+                 color: pickMode ? cRed : cAcc)
+            text(cg, pickMode ? "请点击屏幕…" : "设置坐标",
+                 CGPoint(x: 222, y: 192), 9, .white, bold: true, center: true, centerY: true)
+            fill(cg, CGRect(x: 296, y: 180, width: 236, height: 24), radius: 6, color: cField)
+            stroke(cg, CGRect(x: 296.5, y: 180.5, width: 235, height: 23), radius: 6, color: cFieldBd)
+            let val = killPoint.map { String(format: "%.0f, %.0f", $0.x, $0.y) } ?? "未设置"
+            text(cg, val, CGPoint(x: 414, y: 192), 9, killPoint == nil ? cSub : cText,
+                 center: true, centerY: true)
+        } else {
+            let items = [("自身视野暴露点(兵线)", "自身暴露给敌方兵线"),
+                         ("自身视野暴露点(敌人)", "自身暴露给敌方英雄")]
+            for (i, item) in items.enumerated() {
+                let x = cx + CGFloat(i) * 213
+                fill(cg, CGRect(x: x, y: 56, width: 200, height: 76), radius: 8, color: cCard)
+                stroke(cg, CGRect(x: x + 0.5, y: 56.5, width: 199, height: 75), radius: 8, color: cCardBd)
+                checkbox(cg, CGPoint(x: x + 12, y: 70), toggles[item.0] == true)
+                text(cg, item.0, CGPoint(x: x + 34, y: 70), 9, cText)
+                text(cg, item.1, CGPoint(x: x + 12, y: 104), 7.5, cSub)
+            }
+            fill(cg, CGRect(x: cx, y: 144, width: cw, height: 80), radius: 8, color: cCard)
+            stroke(cg, CGRect(x: cx + 0.5, y: 144.5, width: cw - 1, height: 79), radius: 8, color: cCardBd)
+            checkbox(cg, CGPoint(x: 144, y: 158), toggles["小地图敌人视野"] == true)
+            text(cg, "小地图敌人视野", CGPoint(x: 166, y: 158), 10, cText, bold: true)
+            infoIcon(cg, CGPoint(x: 146, y: 188), cAcc)
+            text(cg, "头像亮表示暴露视野，头像暗表示处于视野盲区", CGPoint(x: 162, y: 183), 8, cSub)
         }
     }
 
     private func drawSettingsPage(_ cg: CGContext) {
         for (i, name) in sliderNames.enumerated() {
-            let y = 18 + CGFloat(i) * 58
-            fill(cg, CGRect(x: 116, y: y, width: 430, height: 50), radius: 9, color: cCard)
-            stroke(cg, CGRect(x: 116.5, y: y + 0.5, width: 429, height: 49), radius: 9, color: cCardBd)
-            text(cg, name, CGPoint(x: 128, y: y + 10), 9.5, cText, bold: true)
-            fill(cg, CGRect(x: 500, y: y + 8, width: 36, height: 18), radius: 5, color: UIColor(red: 0.133, green: 0.118, blue: 0.212, alpha: 1))
-            stroke(cg, CGRect(x: 500.5, y: y + 8.5, width: 35, height: 17), radius: 5, color: cPillBd)
-            text(cg, String(format: "%.0f", values[name] ?? 0), CGPoint(x: 518, y: y + 17), 8.5, cText, center: true, centerY: true)
-            slider(cg, x: 128, y: y + 34, w: 362, ratio: ratio(for: name))
+            let y = 12 + CGFloat(i) * 62
+            fill(cg, CGRect(x: cx, y: y, width: cw, height: 54), radius: 9, color: cCard)
+            stroke(cg, CGRect(x: cx + 0.5, y: y + 0.5, width: cw - 1, height: 53), radius: 9, color: cCardBd)
+            text(cg, name, CGPoint(x: 144, y: y + 9), 9.5, cText, bold: true)
+            fill(cg, CGRect(x: 496, y: y + 8, width: 36, height: 18), radius: 5, color: cPill)
+            stroke(cg, CGRect(x: 496.5, y: y + 8.5, width: 35, height: 17), radius: 5, color: cPillBd)
+            text(cg, String(format: "%.0f", values[name] ?? 0),
+                 CGPoint(x: 514, y: y + 17), 8.5, cText, center: true, centerY: true)
+            slider(cg, x: 144, y: y + 36, w: 340, ratio: ratio(for: name))
         }
     }
 
     private func drawAboutPage(_ cg: CGContext) {
-        fill(cg, CGRect(x: 116, y: 12, width: 430, height: 288), radius: 10, color: cCard)
-        stroke(cg, CGRect(x: 116.5, y: 12.5, width: 429, height: 287), radius: 10, color: cCardBd)
-        text(cg, "UU 加速器  v1.6.0", CGPoint(x: 128, y: 28), 11, cText, bold: true)
-        let lines = ["本版本采用独立卡密认证", "请输入有效卡密完成激活", "首次激活后开始计算有效期", "一张卡密仅限一台设备使用"]
+        fill(cg, CGRect(x: cx, y: 12, width: cw, height: 300), radius: 10, color: cCard)
+        stroke(cg, CGRect(x: cx + 0.5, y: 12.5, width: cw - 1, height: 299), radius: 10, color: cCardBd)
+        text(cg, "UU 加速器  v1.6.0", CGPoint(x: 144, y: 28), 11, cText, bold: true)
+        let lines = ["本版本采用独立卡密认证", "请输入有效卡密完成激活",
+                     "首次激活后开始计算有效期", "一张卡密仅限一台设备使用"]
         for (i, line) in lines.enumerated() {
-            text(cg, line, CGPoint(x: 128, y: 52 + CGFloat(i) * 16), 9, cSub)
+            text(cg, line, CGPoint(x: 144, y: 54 + CGFloat(i) * 16), 9, cSub)
         }
-        fill(cg, CGRect(x: 128, y: 128, width: 140, height: 28), radius: 7, color: cAcc)
-        text(cg, "我已了解", CGPoint(x: 198, y: 142), 9, .white, bold: true, center: true, centerY: true)
+        fill(cg, CGRect(x: 144, y: 128, width: 140, height: 26), radius: 7, color: cAcc)
+        text(cg, "我已了解", CGPoint(x: 214, y: 141), 9, .white, bold: true, center: true, centerY: true)
     }
 
     private func drawThemePage(_ cg: CGContext) {
-        fill(cg, CGRect(x: 116, y: 12, width: 430, height: 288), radius: 10, color: cCard)
-        stroke(cg, CGRect(x: 116.5, y: 12.5, width: 429, height: 287), radius: 10, color: cCardBd)
-        text(cg, "菜单主题", CGPoint(x: 128, y: 22), 10.5, cText, bold: true)
+        fill(cg, CGRect(x: cx, y: 12, width: cw, height: 300), radius: 10, color: cCard)
+        stroke(cg, CGRect(x: cx + 0.5, y: 12.5, width: cw - 1, height: 299), radius: 10, color: cCardBd)
+        text(cg, "菜单主题", CGPoint(x: 144, y: 22), 10.5, cText, bold: true)
         for (i, name) in themeNames.enumerated() {
-            let x = 128 + CGFloat(i % 4) * 100
-            let y = 40 + CGFloat(i / 4) * 34
-            fill(cg, CGRect(x: x, y: y, width: 88, height: 28), radius: 7, color: themeColors[i])
+            let x = 144 + CGFloat(i % 4) * 96
+            let y = 44 + CGFloat(i / 4) * 34
+            fill(cg, CGRect(x: x, y: y, width: 84, height: 26), radius: 7, color: themeColors[i])
             if i == themeIndex {
-                stroke(cg, CGRect(x: x + 1, y: y + 1, width: 86, height: 26), radius: 6, color: .white, width: 1.5)
+                stroke(cg, CGRect(x: x + 1, y: y + 1, width: 82, height: 24), radius: 6, color: .white, width: 1.5)
             }
-            text(cg, name, CGPoint(x: x + 44, y: y + 14), 9, .white, bold: true, center: true, centerY: true)
+            text(cg, name, CGPoint(x: x + 42, y: y + 13), 9, .white, bold: true, center: true, centerY: true)
         }
         let rows: [(String, String, CGFloat)] = [("色相", "230°", 0.64), ("饱和度", "60%", 0.60), ("亮度", "95%", 0.95)]
         for (i, row) in rows.enumerated() {
             let y = 120 + CGFloat(i) * 46
-            text(cg, row.0, CGPoint(x: 128, y: y + 6), 9, cText)
-            text(cg, row.1, CGPoint(x: 200, y: y + 6), 8.5, cSub)
-            slider(cg, x: 128, y: y + 26, w: 372, ratio: row.2)
+            text(cg, row.0, CGPoint(x: 144, y: y + 6), 9, cText)
+            text(cg, row.1, CGPoint(x: 216, y: y + 6), 8.5, cSub)
+            slider(cg, x: 144, y: y + 26, w: 352, ratio: row.2)
         }
-        fill(cg, CGRect(x: 128, y: 262, width: 172, height: 28), radius: 7, color: UIColor(red: 0.133, green: 0.118, blue: 0.212, alpha: 1))
-        stroke(cg, CGRect(x: 128.5, y: 262.5, width: 171, height: 27), radius: 7, color: cPillBd)
-        text(cg, "恢复默认蓝色", CGPoint(x: 214, y: 276), 9, cText, center: true, centerY: true)
+        fill(cg, CGRect(x: 144, y: 262, width: 172, height: 26), radius: 7, color: cPill)
+        stroke(cg, CGRect(x: 144.5, y: 262.5, width: 171, height: 25), radius: 7, color: cPillBd)
+        text(cg, "恢复默认蓝色", CGPoint(x: 230, y: 275), 9, cText, center: true, centerY: true)
+    }
+
+    private func valueSpan(_ name: String) -> CGFloat {
+        switch name {
+        case "技能大小": return 60
+        case "技能位置 X": return 400
+        case "技能位置 Y": return 200
+        case "地图大小": return 200
+        case "地图位置": return 200
+        default: return 100
+        }
     }
 
     private func ratio(for name: String) -> CGFloat {
         let v = values[name] ?? 0
-        let span: CGFloat = name.hasPrefix("技能位置") ? 400 : (name == "地图大小" ? 200 : 60)
-        return max(0, min(1, v / span))
+        return max(0, min(1, v / valueSpan(name)))
     }
 
     // MARK: 绘制原语
 
     private func fill(_ cg: CGContext, _ r: CGRect, radius: CGFloat, color: UIColor) {
         let p = UIBezierPath(roundedRect: r, cornerRadius: radius)
-        color.setFill(); p.fill()
+        color.setFill()
+        p.fill()
     }
 
     private func stroke(_ cg: CGContext, _ r: CGRect, radius: CGFloat, color: UIColor, width: CGFloat = 1) {
         let p = UIBezierPath(roundedRect: r, cornerRadius: radius)
-        color.setStroke(); p.lineWidth = width; p.stroke()
+        color.setStroke()
+        p.lineWidth = width
+        p.stroke()
     }
 
     private func text(_ cg: CGContext, _ s: String, _ p: CGPoint, _ size: CGFloat, _ color: UIColor,
@@ -940,11 +1022,11 @@ final class UUControlPanel {
 
     private func pill(_ cg: CGContext, _ x: CGFloat, _ y: CGFloat, _ name: String) {
         let on = toggles[name] == true
-        fill(cg, CGRect(x: x, y: y, width: 200, height: 28), radius: 7, color: cPill)
-        stroke(cg, CGRect(x: x + 0.5, y: y + 0.5, width: 199, height: 27), radius: 7,
+        fill(cg, CGRect(x: x, y: y, width: 190, height: 26), radius: 7, color: cPill)
+        stroke(cg, CGRect(x: x + 0.5, y: y + 0.5, width: 189, height: 25), radius: 7,
                color: on ? cPillBd : UIColor(red: 0.235, green: 0.220, blue: 0.314, alpha: 1))
-        checkbox(cg, CGPoint(x: x + 8, y: y + 7), on)
-        text(cg, name, CGPoint(x: x + 28, y: y + 14), 9, cText, centerY: true)
+        checkbox(cg, CGPoint(x: x + 8, y: y + 6), on)
+        text(cg, name, CGPoint(x: x + 28, y: y + 13), 9, cText, centerY: true)
     }
 
     private func checkbox(_ cg: CGContext, _ p: CGPoint, _ on: Bool) {
@@ -956,18 +1038,90 @@ final class UUControlPanel {
             check.move(to: CGPoint(x: p.x + 3, y: p.y + 7))
             check.addLine(to: CGPoint(x: p.x + 6, y: p.y + 10.5))
             check.addLine(to: CGPoint(x: p.x + 11, y: p.y + 4))
-            UIColor.white.setStroke(); check.lineWidth = 1.6; check.stroke()
+            UIColor.white.setStroke()
+            check.lineWidth = 1.6
+            check.stroke()
         } else {
-            stroke(cg, r.insetBy(dx: 0.5, dy: 0.5), radius: 3, color: UIColor(red: 0.353, green: 0.353, blue: 0.431, alpha: 1))
+            stroke(cg, r.insetBy(dx: 0.5, dy: 0.5), radius: 3,
+                   color: UIColor(red: 0.353, green: 0.353, blue: 0.431, alpha: 1))
         }
     }
 
     private func slider(_ cg: CGContext, x: CGFloat, y: CGFloat, w: CGFloat, ratio: CGFloat) {
-        fill(cg, CGRect(x: x, y: y, width: w, height: 4), radius: 2, color: UIColor(red: 0.173, green: 0.157, blue: 0.259, alpha: 1))
-        fill(cg, CGRect(x: x, y: y, width: max(4, w * ratio), height: 4), radius: 2, color: cAcc)
+        fill(cg, CGRect(x: x, y: y, width: w, height: 5), radius: 2.5,
+             color: UIColor(red: 0.173, green: 0.157, blue: 0.259, alpha: 1))
+        fill(cg, CGRect(x: x, y: y, width: max(5, w * ratio), height: 5), radius: 2.5, color: cAcc)
         let cx = x + w * ratio
-        let knob = CGRect(x: cx - 6, y: y - 5, width: 12, height: 12)
+        let knob = CGRect(x: cx - 6.5, y: y - 4, width: 13, height: 13)
         UIColor(red: 0.941, green: 0.941, blue: 1, alpha: 1).setFill()
         UIBezierPath(ovalIn: knob).fill()
+    }
+
+    private func infoIcon(_ cg: CGContext, _ p: CGPoint, _ color: UIColor) {
+        color.setFill()
+        UIBezierPath(ovalIn: CGRect(x: p.x, y: p.y - 5, width: 10, height: 10)).fill()
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.boldSystemFont(ofSize: 7.5),
+            .foregroundColor: UIColor.white,
+        ]
+        ("i" as NSString).draw(at: CGPoint(x: p.x + 3.8, y: p.y - 4.8), withAttributes: attrs)
+    }
+
+    private func navIcon(_ cg: CGContext, _ index: Int, _ x: CGFloat, _ y: CGFloat, _ color: UIColor) {
+        color.setStroke()
+        color.setFill()
+        switch index {
+        case 0:
+            for k in 0..<3 {
+                let p = UIBezierPath()
+                let yy = y - 5 + CGFloat(k) * 4.5
+                p.move(to: CGPoint(x: x, y: yy))
+                p.addLine(to: CGPoint(x: x + 6, y: yy - 3.5))
+                p.addLine(to: CGPoint(x: x + 12, y: yy))
+                p.lineWidth = 1.3
+                p.stroke()
+            }
+        case 1:
+            let p = UIBezierPath()
+            p.move(to: CGPoint(x: x + 7.5, y: y - 8))
+            p.addLine(to: CGPoint(x: x + 1.5, y: y + 0.5))
+            p.addLine(to: CGPoint(x: x + 6, y: y + 0.5))
+            p.addLine(to: CGPoint(x: x + 4.5, y: y + 8))
+            p.addLine(to: CGPoint(x: x + 10.5, y: y - 0.5))
+            p.addLine(to: CGPoint(x: x + 6, y: y - 0.5))
+            p.close()
+            p.fill()
+        case 2:
+            for k in 0..<3 {
+                let yy = y - 5 + CGFloat(k) * 5
+                let p = UIBezierPath()
+                p.move(to: CGPoint(x: x, y: yy))
+                p.addLine(to: CGPoint(x: x + 12, y: yy))
+                p.lineWidth = 1.2
+                p.stroke()
+                let kx = x + (k == 1 ? 3.5 : 8)
+                UIBezierPath(ovalIn: CGRect(x: kx, y: yy - 1.6, width: 3.2, height: 3.2)).fill()
+            }
+        case 3:
+            let c = UIBezierPath(ovalIn: CGRect(x: x, y: y - 7, width: 14, height: 14))
+            c.lineWidth = 1.2
+            c.stroke()
+            UIBezierPath(ovalIn: CGRect(x: x + 6.2, y: y - 4.2, width: 1.8, height: 1.8)).fill()
+            let stem = UIBezierPath()
+            stem.move(to: CGPoint(x: x + 7, y: y - 1))
+            stem.addLine(to: CGPoint(x: x + 7, y: y + 4))
+            stem.lineWidth = 1.4
+            stem.stroke()
+        default:
+            let c = UIBezierPath(ovalIn: CGRect(x: x, y: y - 7, width: 14, height: 14))
+            c.lineWidth = 1.2
+            c.stroke()
+            for k in 0..<3 {
+                let a = CGFloat(k) * 2.094 + 0.6
+                let px = x + 7 + cos(a) * 4.2
+                let py = y + sin(a) * 4.2
+                UIBezierPath(ovalIn: CGRect(x: px - 1, y: py - 1, width: 2, height: 2)).fill()
+            }
+        }
     }
 }
