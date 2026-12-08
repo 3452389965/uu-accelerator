@@ -572,76 +572,41 @@ static const uint64_t  kAXIconScratch = 0x3500;
     }
 }
 
-/// 把一个点从视图坐标转到指定 UICoordinateSpace，拿回转换结果。
-- (BOOL)convertPoint:(CGPoint)p on:(uint64_t)view toSpace:(uint64_t)space out:(CGPoint *)out {
-    if (!_rc || !view || !space) return NO;
-    const void *vals[1] = { &p };
-    size_t sizes[1] = { sizeof(p) };
-    CGPoint r = CGPointZero;
-    if (![self callMain:view selector:"convertPoint:toCoordinateSpace:"
-                 values:vals sizes:sizes count:1 ret:&r retSize:sizeof(r)]) return NO;
-    if (out) *out = r;
-    return YES;
-}
-
-/// 反向自转角：SpringBoard 的场景坐标恒为竖屏，横屏游戏时整个窗口被系统转了 90°，
-/// 画在窗口坐标里的球图标/面板会跟着转（19:36 真机截图：菜单文字竖排）。
+/// 反向自转角：SpringBoard 的场景坐标恒为竖屏（20:02 实测
+/// UIScreen.bounds=393x852 时 scene 也是竖屏、windowScene.interfaceOrientation
+/// 恒为 1，convertPoint:toCoordinateSpace: 探针同样给 identity——旋转发生在
+/// 显示层，不在视图树里）。唯一可靠的两个数据源：
+///   · UIScreen.bounds：跟着前台 App 的界面朝向走，横屏时是 852x393 → 定幅度；
+///   · UIDevice.orientation：跟着物理姿态走 → 定方向。
 ///
-/// 首选实测：把窗口的 +x 轴投影到 UIScreen.coordinateSpace（随界面旋转的“世界”
-/// 坐标系），atan2 直接得到场景相对屏幕的转角，反向即所需自转角。这条路不依赖
-/// interfaceOrientation 的枚举约定（landscapeLeft/Right 的语义极易搞反）。
-/// 实测失败再退回枚举查表：3=landscapeLeft 需 -90°，4=landscapeRight 需 +90°。
+/// 方向推导（20:03 真机截图：面板文字竖排、内容被转 -90°，需 +90° 回正）：
+///   设备顺时针转 90°（Home 键在左）= UIInterfaceOrientationLandscapeLeft(3)
+///   = UIDeviceOrientationLandscapeRight(4) → 内容被转 -90° → 自转 +90°。
+/// 故 device 4 → +π/2，device 3 → -π/2。
 - (CGFloat)hudCounterRotation {
-    int64_t o = -1;
-    if (_win && _screen) {
-        uint64_t world = [self msg:_screen sel:"coordinateSpace" a0:0 a1:0 a2:0 a3:0];
-        CGPoint p0 = CGPointZero, p1 = CGPointZero;
-        BOOL ok0 = [self convertPoint:CGPointMake(0, 0) on:_win toSpace:world out:&p0];
-        BOOL ok1 = [self convertPoint:CGPointMake(64, 0) on:_win toSpace:world out:&p1];
-        CGFloat dx = p1.x - p0.x;
-        CGFloat dy = p1.y - p0.y;
-        if (ok0 && ok1 && (fabs(dx) + fabs(dy)) > 1.0) {
-            CGFloat a = -atan2(dy, dx);
-            while (a > M_PI)  a -= 2 * M_PI;
-            while (a < -M_PI) a += 2 * M_PI;
-            // 探针给 0 但界面是横屏 = UIScreen.coordinateSpace 没跟着界面转，
-            // 这条数据不可信，退回 interfaceOrientation 查表。
-            if (fabs(a) < 0.01) {
-                uint64_t scene = [self msg:_win sel:"windowScene" a0:0 a1:0 a2:0 a3:0];
-                if (scene) o = (int64_t)[self msg:scene sel:"interfaceOrientation" a0:0 a1:0 a2:0 a3:0];
-                if (o == 3 || o == 4) {
-                    CGFloat f = (o == 3) ? -M_PI_2 : M_PI_2;
-                    AXBridgeLog(@"[UU-WIN]", @"rotation probe=0 but orientation=%lld -> fallback %.3f",
-                                o, f);
-                    return f;
-                }
-            }
-            static CGFloat sLastProbe = 999.0;
-            if (fabs(a - sLastProbe) > 0.01) {
-                sLastProbe = a;
-                AXBridgeLog(@"[UU-WIN]", @"rotation probe dx=%.1f dy=%.1f counter=%.3f",
-                            dx, dy, a);
-            }
-            return a;
-        }
-        AXBridgeLog(@"[UU-WIN]", @"rotation probe failed ok0=%d ok1=%d p0=(%.1f,%.1f) p1=(%.1f,%.1f)",
-                    ok0, ok1, p0.x, p0.y, p1.x, p1.y);
-    }
-    o = 1;
-    if (_win) {
-        uint64_t scene = [self msg:_win sel:"windowScene" a0:0 a1:0 a2:0 a3:0];
-        if (scene) {
-            o = (int64_t)[self msg:scene sel:"interfaceOrientation" a0:0 a1:0 a2:0 a3:0];
-        }
-    }
+    CGRect scr = [self screenBounds];
+    BOOL screenLandscape = scr.size.width > scr.size.height;
+    int64_t dev = 0;
+    uint64_t clsDev = [self clsFor:"UIDevice"];
+    uint64_t curDev = clsDev ? [self msg:clsDev sel:"currentDevice" a0:0 a1:0 a2:0 a3:0] : 0;
+    if (curDev) dev = (int64_t)[self msg:curDev sel:"orientation" a0:0 a1:0 a2:0 a3:0];
+
     CGFloat a = 0.0;
-    if (o == 3)      a = -M_PI_2;
-    else if (o == 4) a = M_PI_2;
-    else if (o == 2) a = M_PI;
-    static int64_t sLastLogged = -1;
-    if (o != sLastLogged) {
-        sLastLogged = o;
-        AXBridgeLog(@"[UU-WIN]", @"orientation=%lld counterRotation=%.3f (fallback)", o, a);
+    if (screenLandscape) {
+        // 3=landscapeLeft（Home 在右）→ -90°；4=landscapeRight（Home 在左）→ +90°。
+        // 姿态未知（0/5/6）时按 +90° 兜底：横屏下这个方向才是常见握姿。
+        a = (dev == 3) ? -M_PI_2 : M_PI_2;
+    } else if (dev == 2) {
+        a = M_PI;
+    }
+    static int64_t sLastDev = -1;
+    static int sLastLand = -1;
+    int land = screenLandscape ? 1 : 0;
+    if (dev != sLastDev || land != sLastLand) {
+        sLastDev = dev;
+        sLastLand = land;
+        AXBridgeLog(@"[UU-WIN]", @"rotation screen=%.0fx%.0f land=%d device=%lld counter=%.3f",
+                    scr.size.width, scr.size.height, land, dev, a);
     }
     return a;
 }
@@ -1189,12 +1154,15 @@ static const uint64_t  kAXIconScratch = 0x3500;
         [self setAffine:CGAffineTransformMakeRotation(_hudRotation)
                      on:_ball selector:"setTransform:"];
 
+        // 窗口 bounds 用的是 SpringBoard 场景坐标（恒为竖屏）：宽取短边、高取长边。
+        // 装包时若前台已是横屏游戏，_screenBounds 会是 852x393，直接用会把
+        // 画布铺成横向、球被推出屏幕（20:02 的 host=(16,173) 就是这么来的）。
+        CGFloat Wp = MIN(_screenBounds.size.width, _screenBounds.size.height);
+        CGFloat Hp = MAX(_screenBounds.size.width, _screenBounds.size.height);
         CGRect b = CGRectMake(-(_center.x - kAXHUDBubbleSide / 2.0),
                               -(_center.y - kAXHUDBubbleSide / 2.0),
-                              _screenBounds.size.width,
-                              _screenBounds.size.height);
-        CGPoint c = CGPointMake(_screenBounds.size.width / 2.0,
-                                _screenBounds.size.height / 2.0);
+                              Wp, Hp);
+        CGPoint c = CGPointMake(Wp / 2.0, Hp / 2.0);
 
         [self beginCATransaction];
         [self setRect:b on:_win selector:"setBounds:"];
