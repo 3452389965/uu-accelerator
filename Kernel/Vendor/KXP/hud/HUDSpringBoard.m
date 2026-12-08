@@ -2,7 +2,8 @@
 //  HUDSpringBoard.m — 跨 App 悬浮球 / 自治控制面（运行在 SpringBoard 进程内）
 //
 //  对齐《UU加速器开发.md》§10–§14 + AX Pro Max 1.5.3 技术栈：
-//   - 野生 UIWindow：alloc/initWithFrame，禁止 initWithWindowScene:
+//   - 野生 UIWindow：必须挂到 UIWindowScene（iOS 13+ 无 scene 的 window 不显示），
+//     仍不 makeKeyAndVisible，只 setHidden:NO，避免抢 SpringBoard 的 key window
 //   - windowLevel = 10000000.0，**不用 makeKeyAndVisible**，用 setHidden:NO
 //   - 球 54pt / 圆角 27 / 主色 #12a9b8 / 初始 (20,100)，compact/full 球心不跳位
 //   - 租约：mach port RECEIVE + 心跳，3s 超时清理（App 死后球可在 SB 内自治）
@@ -46,24 +47,51 @@ extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name,
 #define UU_BALL_SIZE 54.0
 #define UU_MENU_BUTTON_H 30.0
 // App 与 SpringBoard 跨 bootstrap 命名空间，进程名走共享文件传递。
-#define UU_TARGET_PROC_FILE "/tmp/uu_target_proc"   // 游戏 p_comm
-#define UU_SELF_PROC_FILE   "/tmp/uu_self_proc"     // UU App 自身 p_comm
+//
+// 落点必须放在 App 自己的数据容器里：App 是沙盒进程，写 /tmp 会被
+// 直接拒绝（实测 "You don't have permission to save the file ... in the
+// folder tmp" / NSPOSIXErrorDomain Code=1）。SpringBoard 不受沙盒限制，
+// 可以遍历 /var/mobile/Containers/Data/Application/*/tmp/ 找到这个文件。
+#define UU_STATE_FILE_NAME "uu_hud_state"
+#define UU_STATE_BASE      "/var/mobile/Containers/Data/Application"
 
-// 读一个以 0/换行结尾的 UTF-8 进程名文件，失败返回 nil。
-static NSString *uu_read_proc_file(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return nil;
-    char buf[128] = {0};
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return nil;
-    buf[n] = '\0';
-    // 去掉尾部换行/空格。
-    while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r' || buf[n-1] == ' ')) {
-        buf[--n] = '\0';
+// 在容器列表里找 UU 写的状态文件；命中后缓存，避免每次菜单点击都遍历。
+static NSString *uu_state_file_path(void)
+{
+    static NSString *cached = nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (cached && [fm fileExistsAtPath:cached]) return cached;
+    cached = nil;
+    NSString *base = @UU_STATE_BASE;
+    NSArray<NSString *> *dirs = [fm contentsOfDirectoryAtPath:base error:NULL];
+    for (NSString *d in dirs) {
+        NSString *p = [[base stringByAppendingPathComponent:d]
+                       stringByAppendingPathComponent:@"tmp/" @UU_STATE_FILE_NAME];
+        if ([fm fileExistsAtPath:p]) { cached = p; break; }
     }
-    if (n == 0) return nil;
-    return [NSString stringWithUTF8String:buf];
+    return cached;
+}
+
+// 解析 key=value 行（target=xxx / self=yyy）。找不到文件返回 nil。
+static NSDictionary<NSString *, NSString *> *uu_read_state(void)
+{
+    NSString *path = uu_state_file_path();
+    if (path.length == 0) return nil;
+    NSString *text = [NSString stringWithContentsOfFile:path
+                                               encoding:NSUTF8StringEncoding
+                                                  error:NULL];
+    if (text.length == 0) return nil;
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *line in [text componentsSeparatedByCharactersInSet:
+                            [NSCharacterSet newlineCharacterSet]]) {
+        NSRange eq = [line rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        NSString *k = [line substringToIndex:eq.location];
+        NSString *v = [line substringFromIndex:eq.location + 1];
+        v = [v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (k.length && v.length) out[k] = v;
+    }
+    return out.count ? out : nil;
 }
 
 // 菜单动作枚举（与 AXOverlay.panelActionHandler 的 action 编号一致）：
@@ -140,13 +168,26 @@ static dispatch_source_t gLeaseTimerSource;
 static uint64_t gLeaseDeadline = 0;
 static dispatch_queue_t gLeaseQueue;
 
+static void uu_remove_overlay(BOOL clearState);   // 菜单「退出HUD」用
+
 static UIColor *uuCyan(void) {
     return [UIColor colorWithRed:0x12/255.0 green:0xa9/255.0 blue:0xb8/255.0 alpha:1.0];
 }
 
 #pragma mark - 进程终止（SpringBoard 内自治）
 
-// sysctl(KERN_PROC_ALL) 枚举 + p_comm 精确比较 + kill(SIGKILL)。
+// p_comm 只有 MAXCOMLEN(16) 字节，超长名字（如 ShadowTrackerExtra）会被内核
+// 截成 15 字符。这里按 p_comm 的实际长度做前缀比较，避免 strncmp(name, ..., 16)
+// 在第 15 字节拿 '\0' 与真实字符比较而永远不命中。
+static BOOL uu_comm_matches(const char *comm, const char *name) {
+    if (!comm || !name) return NO;
+    size_t cl = strnlen(comm, MAXCOMLEN);
+    size_t nl = strlen(name);
+    if (cl == 0 || nl < cl) return NO;
+    return strncmp(comm, name, cl) == 0;
+}
+
+// sysctl(KERN_PROC_ALL) 枚举 + p_comm 前缀比较 + kill(SIGKILL)。
 // 返回 >0 为被杀 pid，<=0 为错误码；绝不杀自身（SpringBoard）。
 static int uu_kill_process_named(const char *name) {
     if (!name || name[0] == '\0') return -1;
@@ -159,7 +200,7 @@ static int uu_kill_process_named(const char *name) {
     size_t count = size / sizeof(struct kinfo_proc);
     int result = -5;
     for (size_t i = 0; i < count; i++) {
-        if (strncmp(procs[i].kp_proc.p_comm, name, MAXCOMLEN) == 0) {
+        if (uu_comm_matches(procs[i].kp_proc.p_comm, name)) {
             pid_t pid = procs[i].kp_proc.p_pid;
             if (pid == getpid()) { result = -7; break; }  // 禁止自杀 SpringBoard
             result = (kill(pid, SIGKILL) == 0) ? (int)pid : -6;
@@ -172,9 +213,10 @@ static int uu_kill_process_named(const char *name) {
 
 // 同步 App 写入的进程名（每次杀进程前刷新，避免 mach 命名空间隔离导致消息收不到）。
 static void uu_refresh_proc_names(void) {
-    NSString *t = uu_read_proc_file(UU_TARGET_PROC_FILE);
+    NSDictionary<NSString *, NSString *> *state = uu_read_state();
+    NSString *t = state[@"target"];
     if (t.length > 0) gTargetProcName = [t copy];
-    NSString *s = uu_read_proc_file(UU_SELF_PROC_FILE);
+    NSString *s = state[@"self"];
     if (s.length > 0) gSelfProcName = [s copy];
 }
 
@@ -317,8 +359,11 @@ static void uu_set_capture_bypass(BOOL enabled)
             }
             case UUMenuActionQuitHUD:
                 gFullGeometry = NO;
-                gPanel.hidden = YES;  // 只收面板，球和窗口留着
+                gPanel.hidden = YES;
                 gDim.hidden = YES;
+                // 「退出HUD」= 拆窗口，不是收面板；否则菜单项名不副实，
+                // 用户点完球还在，只能重启 SpringBoard 才能清掉。
+                uu_remove_overlay(YES);
                 break;
         }
     });
@@ -525,11 +570,52 @@ static void uu_lease_install(void)
 
 #pragma mark - install
 
+static void kxp_install(void);   // 供 scene 通知回调重入
+
+// iOS 13+ 的 UIWindow 必须绑定 UIWindowScene 才会进渲染树：
+// 只 alloc/initWithFrame 得到的 window，windowScene 为 nil，hidden=NO 也不显示。
+// SpringBoard 里用 connectedScenes 取前台 active 的那个 scene。
+static UIWindowScene *uu_active_window_scene(void)
+{
+    UIApplication *app = UIApplication.sharedApplication;
+    if (![app respondsToSelector:@selector(connectedScenes)]) return nil;
+    UIWindowScene *fallback = nil;
+    for (UIScene *s in app.connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (ws.activationState == UISceneActivationStateForegroundActive) return ws;
+        if (!fallback) fallback = ws;
+    }
+    return fallback;
+}
+
+static void uu_wait_for_scene(void)
+{
+    static BOOL observing = NO;
+    if (observing) return;
+    observing = YES;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    void (^retry)(NSNotification *) = ^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ kxp_install(); });
+    };
+    [nc addObserverForName:UIWindowSceneDidConnectNotification
+                    object:nil queue:[NSOperationQueue mainQueue] usingBlock:retry];
+    [nc addObserverForName:UISceneDidActivateNotification
+                    object:nil queue:[NSOperationQueue mainQueue] usingBlock:retry];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil queue:[NSOperationQueue mainQueue] usingBlock:retry];
+    NSLog(@"[UU-WIN] no window scene yet, waiting for connect/activate");
+}
+
 static void kxp_install(void)
 {
     if (gInstalled || gWindow) return;
-    CGRect bounds = UIScreen.mainScreen.bounds;
-    gWindow = [[UIWindow alloc] initWithFrame:bounds];
+    UIWindowScene *scene = uu_active_window_scene();
+    if (!scene) { uu_wait_for_scene(); return; }
+    CGRect bounds = scene.coordinateSpace.bounds;
+    if (CGRectIsEmpty(bounds)) bounds = UIScreen.mainScreen.bounds;
+    gWindow = [[UIWindow alloc] initWithWindowScene:scene];
+    gWindow.frame = bounds;
     if (!gWindow) return;
     gWindow.windowLevel = UU_WINDOW_LEVEL;
     gWindow.backgroundColor = [UIColor clearColor];

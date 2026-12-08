@@ -43,10 +43,18 @@ int UUKillProcessNamed(const char *name) {
     size_t count = size / sizeof(struct kinfo_proc);
     struct kinfo_proc *procs = (struct kinfo_proc *)buf;
     int result = -5;
+    pid_t self = getpid();
     for (size_t i = 0; i < count; i++) {
         const char *pname = procs[i].kp_proc.p_comm;
-        if (strncmp(pname, name, MAXCOMLEN) == 0) {
-            result = kill(procs[i].kp_proc.p_pid, SIGKILL) == 0 ? 0 : -6;
+        // p_comm 只有 MAXCOMLEN(16) 字节，长名字被内核截断成 15 字符；
+        // 按 p_comm 实际长度做前缀比较，否则 ShadowTrackerExtra 这类名字永远不命中。
+        size_t cl = strnlen(pname, MAXCOMLEN);
+        if (cl > 0 && strlen(name) >= cl && strncmp(pname, name, cl) == 0) {
+            pid_t pid = procs[i].kp_proc.p_pid;
+            if (pid == self) { result = -7; break; }   // 绝不杀自己
+            // 注意：App 受沙盒限制，kill 其他 App 大概率返回 EPERM(-6)；
+            // 真正的退出动作走 SpringBoard 自治侧（HUDSpringBoard 内 kill）。
+            result = kill(pid, SIGKILL) == 0 ? 0 : -6;
             break;
         }
     }
@@ -701,13 +709,19 @@ static const uint64_t  kAXIconScratch = 0x3500;
     _action5Array = [self newArray];
     uint64_t arrays[5] = { _action1Array, _action2Array, _action3Array,
                            _action4Array, _action5Array };
-    // 贴图 290x230 按 host(320x320) 居中缩放；热区直接用 host 坐标。
+    // 贴图 290x230 以 (0,0) 1:1 贴进 host，热区必须逐行对齐贴图上的方框。
+    // 实测行框（PNG 像素坐标，深色横线）：
+    //   行1 32–54 菜单主题 / 行2 58–80 绘制功能 / 行3 84–106 过直播开关
+    //   行4 110–132 退出自身App / 行5 136–158 退出游戏 / 行6 162–184 版本说明
+    //   行7 188–210 退出HUD
+    // 旧值 82/108/134/160/212 整体下移了一行：点「绘制功能」实际命中过直播，
+    // 点「退出HUD」落在贴图外没有任何反应。
     NSArray *rects = @[
-        [NSValue valueWithBytes:&(CGRect){12, 82, 296, 28} objCType:@encode(CGRect)],
-        [NSValue valueWithBytes:&(CGRect){12, 108, 296, 28} objCType:@encode(CGRect)],
-        [NSValue valueWithBytes:&(CGRect){12, 134, 296, 28} objCType:@encode(CGRect)],
-        [NSValue valueWithBytes:&(CGRect){12, 160, 296, 28} objCType:@encode(CGRect)],
-        [NSValue valueWithBytes:&(CGRect){12, 212, 296, 28} objCType:@encode(CGRect)]
+        [NSValue valueWithBytes:&(CGRect){8, 56, 274, 26} objCType:@encode(CGRect)],   // 2 绘制功能
+        [NSValue valueWithBytes:&(CGRect){8, 82, 274, 26} objCType:@encode(CGRect)],   // 3 过直播开关
+        [NSValue valueWithBytes:&(CGRect){8, 108, 274, 26} objCType:@encode(CGRect)],  // 4 退出自身App
+        [NSValue valueWithBytes:&(CGRect){8, 134, 274, 26} objCType:@encode(CGRect)],  // 5 退出游戏
+        [NSValue valueWithBytes:&(CGRect){8, 186, 274, 24} objCType:@encode(CGRect)]   // 7 退出HUD
     ];
     for (int i = 0; i < 5; i++) {
         CGRect rect = CGRectZero;

@@ -75,9 +75,24 @@ jobs:
           grep -q "kxp_task_port_for_pid" "$SYMS" \
             || { echo "ERROR: libKXP.dylib lacks kxp_task_port_for_pid — stale build"; rm -f "$SYMS"; exit 1; }
           rm -f "$SYMS"
-          # 记录架构，确认与主程序一致（arm64）
+          # 架构闸门：A12+ 真机的宿主进程是 arm64e，只带 arm64 切片的 dylib
+          # 会被 dyld 拒绝（"incompatible architecture (have 'arm64', need 'arm64e')"），
+          # 编译能过、装机也能过，只有运行时 dlopen 才炸。这里按主程序的实际架构校验。
           echo "--- arch ---"
           lipo -info "$APP/Frameworks/libKXP.dylib"
+          lipo -info "$APP/Frameworks/HUDSpringBoard.dylib"
+          APP_ARCHS="$(lipo -archs "$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")")"
+          echo "app archs: $APP_ARCHS"
+          for LIB in libKXP HUDSpringBoard; do
+            LIB_ARCHS="$(lipo -archs "$APP/Frameworks/$LIB.dylib")"
+            echo "$LIB archs: $LIB_ARCHS"
+            for ARCH in $APP_ARCHS; do
+              case " $LIB_ARCHS " in
+                *" $ARCH "*) : ;;
+                *) echo "ERROR: $LIB.dylib lacks $ARCH slice (app=$APP_ARCHS lib=$LIB_ARCHS)"; exit 1 ;;
+              esac
+            done
+          done
           echo "embedded + verified libKXP.dylib / HUDSpringBoard.dylib"
 
       - name: Ad-hoc sign app bundle (installable on device)

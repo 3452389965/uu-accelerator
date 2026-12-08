@@ -275,8 +275,14 @@ final class UUChainDriver: ExecutionChainDriving {
         // S4.6 拉起目标 App。
         emit(.launchingTargetApp, "正在拉起游戏")
         let targetProcs = Bundle.main.infoDictionary?["UUTargetProcesses"] as? [String: String]
-        currentGameProcName = targetProcs?[game.id] ?? game.name
-        SBHostSharedState.publishTargetProcessName(currentGameProcName ?? game.name)
+        // 只能写 p_comm：game.name 是「王者荣耀」这类中文显示名，写进共享状态后
+        // SB 侧永远匹配不到进程，退出游戏会静默失败。映射缺失就留空并告警。
+        let procName = targetProcs?[game.id] ?? ""
+        currentGameProcName = procName.isEmpty ? nil : procName
+        SBHostSharedState.publishTargetProcessName(procName)
+        if procName.isEmpty {
+            UULOG(.warn, "[UU-ACCEL]", "sid=%@ no p_comm mapping for game=%@", sid, game.id)
+        }
         // AX：AudioSession 在切前台过程中激活，不是等 openURL 返回之后再补。
         // 先激活，游戏起来时我们的会话已经 mixable，不会因为「后激活」被顶掉。
         UUBackgroundKeepAlive.shared.start()

@@ -95,6 +95,6 @@
 		<string>audio</string>
 	</array>
 	<key>UUSBAutonomous</key>
-	<true/>
+	<false/>
 </dict>
 </plist>
