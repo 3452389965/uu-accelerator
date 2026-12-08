@@ -94,6 +94,12 @@ final class UULogger {
         case .warn:  logger.warning("\(publicLine, privacy: .public)")
         case .error: logger.error("\(publicLine, privacy: .public)")
         }
+
+        // 双写 stderr：os.Logger 的 info 级不进统一日志流（`dvt oslog` 抓不到），
+        // Documents/uu.log 又依赖 AFC（Wi-Fi 下 house_arrest 常断）。
+        // `dvt launch --stream` 直接读 stderr，是唯一稳定可见的通道，
+        // 因此这里再打一遍 NSLog，保证每条阶段日志都能在宿主侧看到。
+        NSLog("%@", publicLine)
     }
 
     /// 读取当前日志快照（错误 userInfo["trace"] 用）。
