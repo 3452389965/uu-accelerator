@@ -598,7 +598,9 @@ static void uu_wait_for_scene(void)
     void (^retry)(NSNotification *) = ^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{ kxp_install(); });
     };
-    [nc addObserverForName:UIWindowSceneDidConnectNotification
+    // 注意：UIKit 没有 UIWindowSceneDidConnectNotification；
+    // scene 连上/激活分别对应 UISceneWillConnectNotification / UISceneDidActivateNotification。
+    [nc addObserverForName:UISceneWillConnectNotification
                     object:nil queue:[NSOperationQueue mainQueue] usingBlock:retry];
     [nc addObserverForName:UISceneDidActivateNotification
                     object:nil queue:[NSOperationQueue mainQueue] usingBlock:retry];

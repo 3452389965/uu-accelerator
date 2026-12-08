@@ -857,7 +857,9 @@ static const uint64_t  kAXIconScratch = 0x3500;
     AXBridgeLog(@"[UU-WIN]", @"probe views.2 canvas=0x%llx timeout=%d", _canvas, _rc.lastCallTimedOut);
     _dim    = [self newViewWithFrame:screen];
     AXBridgeLog(@"[UU-WIN]", @"probe views.3 dim=0x%llx timeout=%d", _dim, _rc.lastCallTimedOut);
-    _host   = [self newViewWithFrame:CGRectMake(20, 60, 320, 320)];
+    // host 与菜单贴图 1:1（290x230）：贴图按 (0,0) 原尺寸绘制，热区才能用像素坐标
+    // 直接对齐；用 320x320 会在右侧/底部留出 30/90pt 的空白卡片，行也整体偏移。
+    _host   = [self newViewWithFrame:CGRectMake(20, 60, 290, 230)];
     AXBridgeLog(@"[UU-WIN]", @"install step=views canvas=0x%llx dim=0x%llx host=0x%llx t=+%.3fs",
                 _canvas, _dim, _host, CFAbsoluteTimeGetCurrent() - installT0);
     if (!_canvas || !_dim || !_host) {
@@ -1102,7 +1104,8 @@ static const uint64_t  kAXIconScratch = 0x3500;
         // 球在窗口 bounds 坐标恒为 (0,0,60,60)，换成屏幕坐标 = win.frame.origin - win.bounds.origin。
         // 实时读取 win/screen，避免横竖屏旋转后 _center 缓存失准。
         {
-            CGFloat panelSide = 320.0;
+            CGFloat panelW = 290.0;   // 与 uu_panel_texture_ax 的 290x230 一致
+            CGFloat panelH = 230.0;
             CGFloat ballSide  = kAXHUDBubbleSide;
             CGFloat margin    = 16.0;
             CGRect winF = [self getRect:_win    selector:"frame"];
@@ -1112,34 +1115,34 @@ static const uint64_t  kAXIconScratch = 0x3500;
             CGFloat by = winF.origin.y - winB.origin.y;
             CGFloat W  = scrB.size.width  > 0 ? scrB.size.width  : _screenBounds.size.width;
             CGFloat H  = scrB.size.height > 0 ? scrB.size.height : _screenBounds.size.height;
-            CGFloat maxX = MAX(margin, W - panelSide - margin);
-            CGFloat maxY = MAX(margin, H - panelSide - margin);
+            CGFloat maxX = MAX(margin, W - panelW - margin);
+            CGFloat maxY = MAX(margin, H - panelH - margin);
 
             CGFloat hx = margin, hy = margin;
-            if (bx + ballSide + margin + panelSide <= W - margin) {
+            if (bx + ballSide + margin + panelW <= W - margin) {
                 // 球右侧放得下
                 hx = bx + ballSide + margin;
-                hy = MIN(MAX(margin, by - (panelSide - ballSide) / 2.0), maxY);
-            } else if (bx - margin - panelSide >= margin) {
+                hy = MIN(MAX(margin, by - (panelH - ballSide) / 2.0), maxY);
+            } else if (bx - margin - panelW >= margin) {
                 // 球左侧放得下
-                hx = bx - margin - panelSide;
-                hy = MIN(MAX(margin, by - (panelSide - ballSide) / 2.0), maxY);
-            } else if (by + ballSide + margin + panelSide <= H - margin) {
+                hx = bx - margin - panelW;
+                hy = MIN(MAX(margin, by - (panelH - ballSide) / 2.0), maxY);
+            } else if (by + ballSide + margin + panelH <= H - margin) {
                 // 球下方放得下
-                hx = MIN(MAX(margin, bx - (panelSide - ballSide) / 2.0), maxX);
+                hx = MIN(MAX(margin, bx - (panelW - ballSide) / 2.0), maxX);
                 hy = by + ballSide + margin;
-            } else if (by - margin - panelSide >= margin) {
+            } else if (by - margin - panelH >= margin) {
                 // 球上方放得下
-                hx = MIN(MAX(margin, bx - (panelSide - ballSide) / 2.0), maxX);
-                hy = by - margin - panelSide;
+                hx = MIN(MAX(margin, bx - (panelW - ballSide) / 2.0), maxX);
+                hy = by - margin - panelH;
             } else {
-                hx = MIN(MAX(margin, bx - panelSide / 2.0), maxX);
-                hy = MIN(MAX(margin, by - panelSide / 2.0), maxY);
+                hx = MIN(MAX(margin, bx - panelW / 2.0), maxX);
+                hy = MIN(MAX(margin, by - panelH / 2.0), maxY);
             }
-            [self setRect:CGRectMake(hx, hy, panelSide, panelSide)
+            [self setRect:CGRectMake(hx, hy, panelW, panelH)
                        on:_host selector:"setFrame:"];
             AXBridgeLog(@"[UU-WIN]", @"panel host=(%.0f,%.0f,%.0f) ball=(%.0f,%.0f) screen=%.0fx%.0f",
-                        hx, hy, panelSide, bx, by, W, H);
+                        hx, hy, panelW, bx, by, W, H);
         }
     } else {
         [self setBool:YES on:_canvas selector:"setHidden:"];
