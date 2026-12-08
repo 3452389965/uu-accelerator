@@ -50,6 +50,7 @@ final class OverlayController {
     // 只在 rcQueue 上访问
     private var _heartbeatTick = 0
     private var _lastToggleAt: TimeInterval = 0
+    private var _panelDemoScheduled = false
 
     private init() {
         rcQueue.setSpecific(key: rcQueueKey, value: 1)
@@ -439,9 +440,44 @@ final class OverlayController {
             _panelExpanded = next
             overlayLock.unlock()
             UULOG(.info, "[UU-WIN]", "panel expanded=%d", next ? 1 : 0)
-            if next { pushPanelTexture(overlay) }
+            if next {
+                pushPanelTexture(overlay)
+                schedulePanelDemoIfNeeded()
+            }
         } else {
             UULOG(.warn, "[UU-WIN]", "panel toggle failed expanded=%d", next ? 1 : 0)
+        }
+    }
+
+    /// 真机自动化：UU_PANEL_DEMO=1 时按固定坐标依次点五个页面与控件，
+    /// 每次点击后重推贴图。用于无手指环境下验证命中测试 + 重绘链路。
+    /// 跑在 rcQueue；坐标是面板 557x360 本地坐标。
+    private func schedulePanelDemoIfNeeded() {
+        guard !_panelDemoScheduled else { return }
+        let raw = ProcessInfo.processInfo.environment["UU_PANEL_DEMO"] ?? ""
+        guard raw != "", raw != "0" else { return }
+        _panelDemoScheduled = true
+
+        let taps: [(CGPoint, String)] = [
+            (CGPoint(x: 60, y: 128), "nav.advanced"),
+            (CGPoint(x: 222, y: 192), "adv.pickPoint"),
+            (CGPoint(x: 300, y: 300), "adv.pickAt300x300"),
+            (CGPoint(x: 443, y: 28), "adv.tabVision"),
+            (CGPoint(x: 60, y: 171), "nav.settings"),
+            (CGPoint(x: 300, y: 48), "slider.skillSize"),
+            (CGPoint(x: 60, y: 257), "nav.theme"),
+            (CGPoint(x: 60, y: 85), "nav.draw"),
+        ]
+        for (i, item) in taps.enumerated() {
+            rcQueue.asyncAfter(deadline: .now() + 2.5 * Double(i + 1)) { [weak self] in
+                guard let self else { return }
+                let hit = UUControlPanel.shared.handleTap(item.0)
+                UULOG(.info, "[UU-PANEL]", "demo %@ hit=%@", item.1, String(describing: hit))
+                self.overlayLock.lock()
+                let ov = self._overlay
+                self.overlayLock.unlock()
+                if let ov { self.pushPanelTexture(ov) }
+            }
         }
     }
 
