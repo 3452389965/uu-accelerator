@@ -55,6 +55,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 这里保留 BOOL 结果所以用 apply 前缀。
 - (BOOL)applyPanelExpanded:(BOOL)expanded;
 
+/// AX 1.6.0 同款控制面板：App 渲染 557x360 @2x PNG，推到 SpringBoard 的 _host 上。
+- (BOOL)updatePanelTexture:(NSData *)png;
+
+/// 取一次面板点击（host 本地坐标，1x）。没有点击返回 NO。
+- (BOOL)takePanelTapPoint:(CGPoint *)out;
+
 /// 30/20Hz 轮询：手势数组、面板点击、录屏捕获态。
 /// 必须在同一个串行队列调用，RemoteCall 内部锁会串行化。
 - (void)poll;
@@ -67,6 +73,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// action: 1=绘制功能 2=过直播开关 3=退出自身App 4=退出游戏 5=退出HUD。
 /// 菜单点击不会调用 panelTapHandler（面板保持展开）。
 @property (nonatomic, copy, nullable) void (^panelActionHandler)(int action);
+
+/// 面板整块点击回传（host 本地坐标）。命中测试与重绘在 App 侧 UUControlPanel。
+@property (nonatomic, copy, nullable) void (^panelPointHandler)(CGPoint point);
 
 /// 必须最后调用；先拆窗口，再 destroyRemoteCall。
 - (int)destroy;

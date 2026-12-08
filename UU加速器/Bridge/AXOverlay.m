@@ -114,6 +114,9 @@ static const uint64_t  kAXIconScratch = 0x3500;
     uint64_t _tap;
     uint64_t _dimTap;
     uint64_t _panelTextureArray;
+    uint64_t _panelIV;        // 面板贴图视图（App 推 PNG，运行时创建）
+    uint64_t _hostTap;        // 面板整块 tap
+    uint64_t _hostTapArray;
     uint64_t _action1Array;
     uint64_t _action2Array;
     uint64_t _action3Array;
@@ -720,87 +723,77 @@ static const uint64_t  kAXIconScratch = 0x3500;
 /// App 侧 poll 读数组回调 Swift，不往远程传 NSString/CATextLayer（锁屏红线）。
 - (void)installPanelMenuOn:(uint64_t)host {
     if (!_rc || !host) return;
-    if (uu_panel_texture_ax_png_len > 0x1000) {
-        AXBridgeLog(@"[UU-WIN]", @"panel menu texture too large %lu",
-                    (unsigned long)uu_panel_texture_ax_png_len);
-        return;
+    // AX 1.6.0 同款整块面板：贴图由 App 侧渲染后经 updatePanelTexture: 推过来，
+    // 这里只挂一个 UITapGestureRecognizer，点击坐标回传给 App 做命中测试。
+    // 这样不再需要每行一个透明热区 + 一个数组（旧方案 5 组，约 100 次远程调用）。
+    _hostTapArray = [self newArray];
+    _hostTap = [self newGesture:"UITapGestureRecognizer" target:_hostTapArray];
+    if (_hostTap) {
+        [self main1:host sel:"addGestureRecognizer:" a0:_hostTap];
     }
-    uint64_t menuMem = RemoteArbCallWithTimeout(100, _rc, mmap, 0, PAGE_SIZE,
-        VM_PROT_READ | VM_PROT_WRITE, MAP_PRIVATE | MAP_ANON, (uint64_t)-1, 0);
-    if (!menuMem || menuMem == UINT64_MAX) {
-        AXBridgeLog(@"[UU-WIN]", @"panel menu mmap failed");
-        return;
-    }
-    // 关键：mmap 返回的是「未落物理页」的私有匿名页。vmmapremotepage 只能把
-    // 已经存在的页映射到本进程，空页会让 get_shmemForPage 返回 NULL，
-    // remote_write 直接失败（真机 19:18 实测：panel menu texture write failed，
-    // 面板只剩暗底、贴图全空）。先用远端 memset 把页落下，再写贴图。
-    // 与 RemoteCall 初始化里 memset(_trojanMem) 的做法一致。
-    RemoteArbCallWithTimeout(100, _rc, memset, menuMem, 0, PAGE_SIZE);
-    if (![_rc remote_write:menuMem from:uu_panel_texture_ax_png
-                      size:uu_panel_texture_ax_png_len]) {
-        AXBridgeLog(@"[UU-WIN]", @"panel menu texture write failed mem=0x%llx len=%lu",
-                    menuMem, (unsigned long)uu_panel_texture_ax_png_len);
-        return;
-    }
-    uint64_t data = [self msg:[self clsFor:"NSData"]
-                          sel:"dataWithBytes:length:"
-                           a0:menuMem a1:uu_panel_texture_ax_png_len a2:0 a3:0];
-    uint64_t image = data ? [self msg:[self clsFor:"UIImage"] sel:"imageWithData:"
-                                   a0:data a1:0 a2:0 a3:0] : 0;
-    if (image) {
-        [self msg:image sel:"retain" a0:0 a1:0 a2:0 a3:0];
-        uint64_t iv = [self allocInit:"UIImageView"];
-        if (iv) {
-            [self setRect:CGRectMake(0, 0, 290, 230) on:iv selector:"setFrame:"];
-            [self setBool:NO on:iv selector:"setUserInteractionEnabled:"];
-            [self setInteger:UIViewContentModeScaleAspectFit on:iv selector:"setContentMode:"];
-            [self main1:iv sel:"setImage:" a0:image];
-            [self main1:host sel:"addSubview:" a0:iv];
-        }
-    }
-
-    // 5 个动作热区（跳过「菜单主题」纯展示行），y 坐标对应贴图行 2..7。
-    _action1Array = [self newArray];
-    _action2Array = [self newArray];
-    _action3Array = [self newArray];
-    _action4Array = [self newArray];
-    _action5Array = [self newArray];
-    uint64_t arrays[5] = { _action1Array, _action2Array, _action3Array,
-                           _action4Array, _action5Array };
-    // 贴图 290x230 以 (0,0) 1:1 贴进 host，热区必须逐行对齐贴图上的方框。
-    // 实测行框（PNG 像素坐标，深色横线）：
-    //   行1 32–54 菜单主题 / 行2 58–80 绘制功能 / 行3 84–106 过直播开关
-    //   行4 110–132 退出自身App / 行5 136–158 退出游戏 / 行6 162–184 版本说明
-    //   行7 188–210 退出HUD
-    // 旧值 82/108/134/160/212 整体下移了一行：点「绘制功能」实际命中过直播，
-    // 点「退出HUD」落在贴图外没有任何反应。
-    NSArray *rects = @[
-        [NSValue valueWithBytes:&(CGRect){8, 56, 274, 26} objCType:@encode(CGRect)],   // 2 绘制功能
-        [NSValue valueWithBytes:&(CGRect){8, 82, 274, 26} objCType:@encode(CGRect)],   // 3 过直播开关
-        [NSValue valueWithBytes:&(CGRect){8, 108, 274, 26} objCType:@encode(CGRect)],  // 4 退出自身App
-        [NSValue valueWithBytes:&(CGRect){8, 134, 274, 26} objCType:@encode(CGRect)],  // 5 退出游戏
-        [NSValue valueWithBytes:&(CGRect){8, 186, 274, 24} objCType:@encode(CGRect)]   // 7 退出HUD
-    ];
-    for (int i = 0; i < 5; i++) {
-        CGRect rect = CGRectZero;
-        [rects[i] getValue:&rect];
-        uint64_t area = [self newViewWithFrame:rect];
-        if (!area) continue;
-        [self main1:host sel:"addSubview:" a0:area];
-        uint64_t g = [self newGesture:"UITapGestureRecognizer" target:arrays[i]];
-        if (g) [self main1:area sel:"addGestureRecognizer:" a0:g];
-    }
-    AXBridgeLog(@"[UU-WIN]", @"panel menu installed mem=0x%llx data=0x%llx image=0x%llx",
-                menuMem, data, image);
+    AXBridgeLog(@"[UU-WIN]", @"panel tap installed host=0x%llx arr=0x%llx tap=0x%llx",
+                host, _hostTapArray, _hostTap);
 }
 
-#pragma mark - L3 建窗
+/// 把 App 渲染好的 557x360 @2x PNG 写进 SpringBoard 里的 1MB 匿名页，
+/// 再 NSData -> UIImage -> UIImageView 挂到 _host 上。
+- (BOOL)updatePanelTexture:(NSData *)png {
+    if (!_rc || !_host || png.length == 0) return NO;
+    static uint64_t sTexMem = 0;
+    static uint64_t sTexCap = 0;
+    if (!sTexMem) {
+        sTexCap = 1 << 20;
+        sTexMem = RemoteArbCallWithTimeout(100, _rc, mmap, 0, sTexCap,
+            VM_PROT_READ | VM_PROT_WRITE, MAP_PRIVATE | MAP_ANON, (uint64_t)-1, 0);
+        if (!sTexMem || sTexMem == UINT64_MAX) {
+            sTexMem = 0;
+            AXBridgeLog(@"[UU-WIN]", @"panel texture mmap failed");
+            return NO;
+        }
+        RemoteArbCallWithTimeout(100, _rc, memset, sTexMem, 0, sTexCap);
+        AXBridgeLog(@"[UU-WIN]", @"panel texture mem=0x%llx cap=%llu", sTexMem, sTexCap);
+    }
+    if (png.length > sTexCap) return NO;
+    if (![_rc remote_write:sTexMem from:png.bytes size:png.length]) {
+        AXBridgeLog(@"[UU-WIN]", @"panel texture write failed len=%lu", (unsigned long)png.length);
+        return NO;
+    }
+    uint64_t data = [self msg:[self clsFor:"NSData"] sel:"dataWithBytes:length:"
+                          a0:sTexMem a1:png.length a2:0 a3:0];
+    uint64_t image = data ? [self msg:[self clsFor:"UIImage"] sel:"imageWithData:"
+                                   a0:data a1:0 a2:0 a3:0] : 0;
+    if (!image) {
+        AXBridgeLog(@"[UU-WIN]", @"panel texture image failed len=%lu", (unsigned long)png.length);
+        return NO;
+    }
+    [self msg:image sel:"retain" a0:0 a1:0 a2:0 a3:0];
+    if (!_panelIV) {
+        _panelIV = [self allocInit:"UIImageView"];
+        if (!_panelIV) return NO;
+        [self msg:_panelIV sel:"retain" a0:0 a1:0 a2:0 a3:0];
+        [self setRect:CGRectMake(0, 0, 557, 360) on:_panelIV selector:"setFrame:"];
+        [self setBool:NO on:_panelIV selector:"setUserInteractionEnabled:"];
+        [self setInteger:UIViewContentModeScaleAspectFit on:_panelIV selector:"setContentMode:"];
+        [self main1:_host sel:"addSubview:" a0:_panelIV];
+    }
+    [self main1:_panelIV sel:"setImage:" a0:image];
+    AXBridgeLog(@"[UU-WIN]", @"panel texture len=%lu iv=0x%llx",
+                (unsigned long)png.length, _panelIV);
+    return YES;
+}
 
-/// 建窗前一枪把用到的类全部解析掉。
-/// objc_getClass 要走 runtime 锁；和主线程 perform 队列交错时偶发 5s 不返回
-/// （probe window.1 cls=0x0 timeout=1 就是在建完 3 个 UIView 之后卡住）。
-/// 放在任何 UIKit 操作之前做，避开与主线程 runtime 锁的争用。
+/// 取一次面板点击（host 本地坐标），取完清空数组。
+- (BOOL)takePanelTapPoint:(CGPoint *)out {
+    if (!_hostTapArray) return NO;
+    if ([self countOf:_hostTapArray] == 0) return NO;
+    uint64_t g = [self msg:_hostTapArray sel:"objectAtIndex:" a0:0 a1:0 a2:0 a3:0];
+    [self clear:_hostTapArray];
+    if (!g) return NO;
+    CGRect r = [self getRect:g selector:"locationInView:" arg:_host];
+    if (out) *out = r.origin;
+    return YES;
+}
+
 - (void)warmClasses {
     static const char *names[] = {
         "UIApplication", "UIScreen", "UIView", "UIWindow", "UIColor", "CALayer",
@@ -918,7 +911,7 @@ static const uint64_t  kAXIconScratch = 0x3500;
     AXBridgeLog(@"[UU-WIN]", @"probe views.3 dim=0x%llx timeout=%d", _dim, _rc.lastCallTimedOut);
     // host 与菜单贴图 1:1（290x230）：贴图按 (0,0) 原尺寸绘制，热区才能用像素坐标
     // 直接对齐；用 320x320 会在右侧/底部留出 30/90pt 的空白卡片，行也整体偏移。
-    _host   = [self newViewWithFrame:CGRectMake(20, 60, 290, 230)];
+    _host   = [self newViewWithFrame:CGRectMake(20, 60, 557, 360)];
     AXBridgeLog(@"[UU-WIN]", @"install step=views canvas=0x%llx dim=0x%llx host=0x%llx t=+%.3fs",
                 _canvas, _dim, _host, CFAbsoluteTimeGetCurrent() - installT0);
     if (!_canvas || !_dim || !_host) {
@@ -1180,8 +1173,8 @@ static const uint64_t  kAXIconScratch = 0x3500;
         // Wc/Hc 是 SpringBoard 场景的竖屏尺寸（屏幕短边/长边）。
         // 贴图按 290x230 正向绘制，host 自转 90° 后包围盒宽高互换，布局要按包围盒算。
         {
-            CGFloat panelW = 290.0;   // 与 uu_panel_texture_ax 的 290x230 一致
-            CGFloat panelH = 230.0;
+            CGFloat panelW = 557.0;   // 与 App 侧 UUControlPanel.size 一致
+            CGFloat panelH = 360.0;
             CGFloat ballSide  = kAXHUDBubbleSide;
             CGFloat margin    = 16.0;
             CGRect winF = [self getRect:_win    selector:"frame"];
@@ -1269,14 +1262,9 @@ static const uint64_t  kAXIconScratch = 0x3500;
     if (_panelExpanded) {
         // 菜单动作优先于 dim 收起：热区视图在 host 内，dim tap 不会收到菜单点击；
         // 这里仍先读动作数组，避免触摸事件分发顺序波动时丢失动作。
-        int action = 0;
-        if ([self countOf:_action1Array] > 0) { [self clear:_action1Array]; action = 1; }
-        else if ([self countOf:_action2Array] > 0) { [self clear:_action2Array]; action = 2; }
-        else if ([self countOf:_action3Array] > 0) { [self clear:_action3Array]; action = 3; }
-        else if ([self countOf:_action4Array] > 0) { [self clear:_action4Array]; action = 4; }
-        else if ([self countOf:_action5Array] > 0) { [self clear:_action5Array]; action = 5; }
-        if (action != 0) {
-            if (self.panelActionHandler) self.panelActionHandler(action);
+        CGPoint pt = CGPointZero;
+        if ([self takePanelTapPoint:&pt]) {
+            if (self.panelPointHandler) self.panelPointHandler(pt);
             return;
         }
         if ([self countOf:_dimTapArray] > 0) {
