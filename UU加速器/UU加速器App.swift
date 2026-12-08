@@ -34,6 +34,9 @@ struct UU加速器App: App {
                     // 回前台：恢复 10s 下限；安装窗口内不要清掉 OverlayController
                     // 设的 2.5s 上限，否则宿主失联又会退回逐个 10s 超时。
                     AXOverlay.setRemoteTimeoutFloorMs(10000)
+                    // 加速器前台常亮：默认 30s 自动锁屏会在 kernel/overlay 阶段把屏熄掉，
+                    // 截图全黑、看不到球与绘制，误判成「安装失败」。
+                    UIApplication.shared.isIdleTimerDisabled = true
                     let state = OverlayController.shared.state
                     if state != .binding && state != .installing {
                         AXOverlay.setRemoteTimeoutCeilingMs(0)

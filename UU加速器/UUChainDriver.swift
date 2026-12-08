@@ -351,7 +351,10 @@ final class UUChainDriver: ExecutionChainDriving {
                 msg.removeLast(suffix.count)
             }
             onStage(game, .idle, msg)
-            OverlayController.shared.terminate()
+            // 失败不再销毁悬浮层。
+            // teardown 会拆掉 SpringBoard 侧的 RemoteCall，拆链瞬间 exception handler
+            // 失去 reply 端，CoverSheet 转场卡死 → 整机锁屏（真机 03:44 / 03:49 两次复现）。
+            // 球留给用户手动关闭（面板「退出」），失败只把按钮打回 idle。
         }
         lock.lock()
         runningGames.remove(game.id)
@@ -397,11 +400,30 @@ final class UUChainDriver: ExecutionChainDriving {
         guard let wsClass = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
               let workspace = wsClass.perform(NSSelectorFromString("defaultWorkspace"))?
                 .takeUnretainedValue() as? NSObject else { return false }
+
+        // 1) 单查：iOS 17 及以前可用；iOS 18 对非系统 App 常返回 nil（真机实测
+        //    com.tencent.smoba 已装仍 installed=0）。
         let sel = NSSelectorFromString("applicationForBundleIdentifier:")
-        guard let method = class_getInstanceMethod(type(of: workspace), sel) else { return false }
-        typealias Lookup = @convention(c) (AnyObject, Selector, NSString?) -> AnyObject?
-        let fn = unsafeBitCast(method_getImplementation(method), to: Lookup.self)
-        return fn(workspace, sel, bundleID as NSString) != nil
+        if let method = class_getInstanceMethod(type(of: workspace), sel) {
+            typealias Lookup = @convention(c) (AnyObject, Selector, NSString?) -> AnyObject?
+            let fn = unsafeBitCast(method_getImplementation(method), to: Lookup.self)
+            if fn(workspace, sel, bundleID as NSString) != nil { return true }
+        }
+
+        // 2) 全量遍历兜底：allInstalledApplications 在沙盒内仍返回完整列表。
+        let allSel = NSSelectorFromString("allInstalledApplications")
+        guard let m2 = class_getInstanceMethod(type(of: workspace), allSel) else { return false }
+        typealias AllApps = @convention(c) (AnyObject, Selector) -> NSArray?
+        let fn2 = unsafeBitCast(method_getImplementation(m2), to: AllApps.self)
+        guard let list = fn2(workspace, allSel) else { return false }
+        for case let proxy as NSObject in list {
+            let bidSel = NSSelectorFromString("bundleIdentifier")
+            guard let m3 = class_getInstanceMethod(type(of: proxy), bidSel) else { continue }
+            typealias Bid = @convention(c) (AnyObject, Selector) -> NSString?
+            let fn3 = unsafeBitCast(method_getImplementation(m3), to: Bid.self)
+            if (fn3(proxy, bidSel) as String?) == bundleID { return true }
+        }
+        return false
     }
 
     /// openURL 之后确认「真的切走了」：本 App 进 background 才说明目标到了前台。
@@ -425,6 +447,15 @@ final class UUChainDriver: ExecutionChainDriving {
         let bundles = plist?["UUTargetBundles"] as? [String: String]
         let schemes = plist?["UUTargetSchemes"] as? [String: String]
         let fallbacks = plist?["UUFallbackSchemes"] as? [String: String]
+
+        // 0) 目标进程已在运行：直接 attach，不再拉起。
+        // 王者荣耀在这台设备上是 com.tencent.smoba，bundle 查询在 iOS 18 返回 nil，
+        // 但内核侧 proc 名（smoba）一直能命中；resident 优先是 AX「启动应用」的等价行为。
+        // 不做这一步会出现：installed=0 → scheme 全 rejected → launch.fail → teardown → CoverSheet 卡死锁屏。
+        if pf.resident {
+            UULOG(.info, "[UU-ACCEL]", "target resident proc=%@, attach without launch", pf.procName ?? "-")
+            return true
+        }
 
         // 1) bundle id：越狱环境可用，不依赖 scheme 声明。
         if let bundleID = pf.bundleID ?? bundles?[game.id],
