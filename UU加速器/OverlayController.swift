@@ -284,10 +284,10 @@ final class OverlayController {
         sendLease(id: 0)
 
         // SpringBoard 重启后内存态会丢：位图变化立即补推，另外每 5 拍兜底重发一次。
-        let bits = drawBits()
+        let bits = UUControlPanel.shared.drawBits()
         if bits != _lastDrawBits || _heartbeatTick % 5 == 0 {
             _lastDrawBits = bits
-            sendDrawConfig()
+            UUControlPanel.shared.sendDrawConfig()
         }
 
         // 看门狗不再走 SpringBoard 主 runloop（那条路要 NSInvocation + 主线程派发，
@@ -397,52 +397,10 @@ final class OverlayController {
         }
     }
 
-    /// 面板 13 个绘制开关 → 位图。位序必须与 HUDSpringBoard.m 的 UUDrawBit* 一致。
-    private func drawBits() -> UInt32 {
-        let order: [(String, UInt32)] = [
-            ("小地图绘制", 1 << 0), ("小地图血量", 1 << 1), ("小地图回城", 1 << 2),
-            ("小地图野怪", 1 << 3), ("小地图兵线", 1 << 4), ("召唤师技能", 1 << 5),
-            ("大地图射线", 1 << 6), ("大地图方框", 1 << 7), ("大地图头像", 1 << 8),
-            ("斩杀敌人", 1 << 9),
-            ("自身视野暴露点(兵线)", 1 << 10), ("自身视野暴露点(敌人)", 1 << 11),
-            ("小地图敌人视野", 1 << 12),
-        ]
-        var bits: UInt32 = 0
-        for (name, bit) in order where toggles[name] == true { bits |= bit }
-        if bits != 0 { bits |= (1 << 31) }   // 有任一功能即开总开关
-        return bits
-    }
-
-    /// 下发绘制配置到 SpringBoard（msgh_id=6，body 为 60 字节 uu_draw_cfg）。
-    func sendDrawConfig() {
-        var r: CGFloat = 0.07, g: CGFloat = 0.85, b: CGFloat = 1.0, a: CGFloat = 1
-        accent.getRed(&r, green: &g, blue: &b, alpha: &a)
-
-        var body = [UInt8](repeating: 0, count: 60)
-        func put32(_ v: UInt32, _ o: Int) {
-            body[o] = UInt8(v & 0xFF); body[o+1] = UInt8((v >> 8) & 0xFF)
-            body[o+2] = UInt8((v >> 16) & 0xFF); body[o+3] = UInt8((v >> 24) & 0xFF)
-        }
-        func putF(_ v: Float, _ o: Int) { put32(v.bitPattern, o) }
-
-        let bits = drawBits()
-        put32(0x5544_5243, 0)                 // 'UDRC'
-        put32(bits, 4)
-        put32(UInt32(max(0, themeIndex)), 8)
-        put32(0, 12)
-        putF(Float(r), 16); putF(Float(g), 20); putF(Float(b), 24)
-        putF(Float(values["地图大小"] ?? 124), 28)
-        putF(Float(values["地图位置"] ?? 42), 32)
-        putF(Float(values["地图位置"] ?? 42), 36)
-        putF(Float(values["技能大小"] ?? 22), 40)
-        putF(Float(values["技能位置 X"] ?? 246), 44)
-        putF(Float(values["技能位置 Y"] ?? 36), 48)
-        putF(Float(killPoint?.x ?? 0), 52)
-        putF(Float(killPoint?.y ?? 0), 56)
-
+    /// 绘制配置下发（msgh_id=6，body 由 UUControlPanel 组装成 60 字节 uu_draw_cfg）。
+    func pushDrawConfig(_ body: [UInt8], bits: UInt32) {
         sendLeaseBody(id: 6, body: body)
         _lastDrawBits = bits
-        UULOG(.info, "[UU-DRAW]", "push cfg bits=0x%08x theme=%d", bits, themeIndex)
     }
 
     /// 自治模式 teardown：只发 lease id=2 让 SpringBoard 摘窗，
@@ -755,6 +713,55 @@ final class UUControlPanel {
         "技能大小": 22, "技能位置 X": 246, "技能位置 Y": 36,
         "地图大小": 124, "地图位置": 42,
     ]
+
+    // MARK: 绘制配置下发（→ HUDSpringBoard msgh_id=6）
+
+    /// 13 个绘制开关 → 位图。位序必须与 HUDSpringBoard.m 的 UUDrawBit* 逐位一致。
+    func drawBits() -> UInt32 {
+        let order: [(String, UInt32)] = [
+            ("小地图绘制", 1 << 0), ("小地图血量", 1 << 1), ("小地图回城", 1 << 2),
+            ("小地图野怪", 1 << 3), ("小地图兵线", 1 << 4), ("召唤师技能", 1 << 5),
+            ("大地图射线", 1 << 6), ("大地图方框", 1 << 7), ("大地图头像", 1 << 8),
+            ("斩杀敌人", 1 << 9),
+            ("自身视野暴露点(兵线)", 1 << 10), ("自身视野暴露点(敌人)", 1 << 11),
+            ("小地图敌人视野", 1 << 12),
+        ]
+        var bits: UInt32 = 0
+        for (name, bit) in order where toggles[name] == true { bits |= bit }
+        if bits != 0 { bits |= (1 << 31) }   // 有任一功能即开总开关
+        return bits
+    }
+
+    /// 组装 60 字节 uu_draw_cfg 并交给 OverlayController 发 mach 消息。
+    func sendDrawConfig() {
+        var r: CGFloat = 0.07, g: CGFloat = 0.85, b: CGFloat = 1.0, a: CGFloat = 1
+        accent.getRed(&r, green: &g, blue: &b, alpha: &a)
+
+        var body = [UInt8](repeating: 0, count: 60)
+        func put32(_ v: UInt32, _ o: Int) {
+            body[o] = UInt8(v & 0xFF); body[o+1] = UInt8((v >> 8) & 0xFF)
+            body[o+2] = UInt8((v >> 16) & 0xFF); body[o+3] = UInt8((v >> 24) & 0xFF)
+        }
+        func putF(_ v: Float, _ o: Int) { put32(v.bitPattern, o) }
+
+        let bits = drawBits()
+        put32(0x5544_5243, 0)                 // 'UDRC'
+        put32(bits, 4)
+        put32(UInt32(max(0, themeIndex)), 8)
+        put32(0, 12)
+        putF(Float(r), 16); putF(Float(g), 20); putF(Float(b), 24)
+        putF(Float(values["地图大小"] ?? 124), 28)
+        putF(Float(values["地图位置"] ?? 42), 32)
+        putF(Float(values["地图位置"] ?? 42), 36)
+        putF(Float(values["技能大小"] ?? 22), 40)
+        putF(Float(values["技能位置 X"] ?? 246), 44)
+        putF(Float(values["技能位置 Y"] ?? 36), 48)
+        putF(Float(killPoint?.x ?? 0), 52)
+        putF(Float(killPoint?.y ?? 0), 56)
+
+        OverlayController.shared.pushDrawConfig(body, bits: bits)
+        UULOG(.info, "[UU-DRAW]", "push cfg bits=0x%08x theme=%d", bits, themeIndex)
+    }
 
     private let navNames = ["绘制功能", "进阶功能", "设置功能", "版本说明", "主题设置"]
     private let section1 = ["小地图绘制", "小地图血量", "小地图回城", "小地图野怪", "小地图兵线"]
