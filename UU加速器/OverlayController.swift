@@ -1,5 +1,7 @@
 import Foundation
 import Darwin
+import UIKit
+import CoreGraphics
 
 // MARK: - 悬浮层控制（AX Pro Max 1.5.3 同款）
 //
