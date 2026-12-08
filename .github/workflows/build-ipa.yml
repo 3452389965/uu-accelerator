@@ -23,6 +23,21 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 
+      # XPF 解析内核偏移必须有本机 kernelcache（IMG4/DER，18.8 MB）。
+      # 装机后 App 从自己的 bundle 复制到 Documents/kernelcache，避免依赖
+      # house_arrest 推文件（Wi-Fi 下 apps push 持续 Connection was terminated）。
+      - name: Fetch device kernelcache (XPF offset source)
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-delay 3 -o "UU加速器/kernelcache" \
+            "https://github.com/3452389965/uu-accelerator/releases/download/kc-22B83/kernelcache"
+          ls -l "UU加速器/kernelcache"
+          python3 - <<'PY'
+          data = open("UU加速器/kernelcache", "rb").read(2)
+          assert data == b"\x30\x84", "kernelcache is not IMG4/DER: %r" % data
+          print("kernelcache IMG4 header OK")
+          PY
+
       - name: Static self-tests (KXP source)
         run: |
           set -e
@@ -56,6 +71,9 @@ jobs:
           set -euo pipefail
           APP="build/UU.xcarchive/Products/Applications/UU加速器.app"
           mkdir -p "$APP/Frameworks"
+          test -f "UU加速器/kernelcache" || { echo "ERROR: kernelcache missing (fetch step failed)"; exit 1; }
+          cp "UU加速器/kernelcache" "$APP/kernelcache"
+          ls -l "$APP/kernelcache"
           test -f Kernel/build/kxp/libKXP.dylib || { echo "ERROR: libKXP.dylib missing — refusing to ship UI-only IPA"; exit 1; }
           cp Kernel/build/kxp/libKXP.dylib "$APP/Frameworks/"
           test -f Kernel/build/kxp/HUDSpringBoard.dylib || { echo "ERROR: HUDSpringBoard.dylib missing"; exit 1; }

@@ -28,6 +28,32 @@ static void uu_ds_progress(double progress) {
     if (handler) handler(progress);
 }
 
+/*
+ * 首次启动把 bundle 里的 kernelcache（IMG4/DER）复制到 Documents/kernelcache。
+ * 原因：offsets.m 的 kcpath() 只认 Documents/kernelcache，而 Wi-Fi 下
+ * house_arrest（apps push）不可用，装机后没有任何办法从主机把 18.8 MB 文件
+ * 塞进容器。随包携带后，卸载重装也不再丢偏移源。
+ */
+static void uu_seed_kernelcache(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (docs.length == 0) return;
+    NSString *dst = [docs stringByAppendingPathComponent:@"kernelcache"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:dst]) return;
+    NSString *src = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"kernelcache"];
+    if (![fm fileExistsAtPath:src]) {
+        uu_trace("bridge: no bundled kernelcache to seed");
+        return;
+    }
+    NSError *err = nil;
+    if ([fm copyItemAtPath:src toPath:dst error:&err]) {
+        uu_trace("bridge: kernelcache seeded from bundle");
+    } else {
+        uu_trace("bridge: kernelcache seed FAILED");
+    }
+}
+
 @interface LaraBridge ()
 @property (nonatomic) BOOL hooksInstalled;
 @property (nonatomic) BOOL offsetsReady;
@@ -74,6 +100,7 @@ static void uu_ds_progress(double progress) {
 - (BOOL)prepareOffsets {
     if (self.offsetsReady) return YES;
     uu_trace("bridge: prepareOffsets enter (local kernelcache only)");
+    uu_seed_kernelcache();
     init_offsets();
     offsets_init();
     // 只解析 Documents/kernelcache，绝不在这里下载。

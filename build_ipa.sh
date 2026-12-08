@@ -35,6 +35,18 @@ APP="$OUT/UU.xcarchive/Products/Applications/$APP_NAME.app"
 
 echo "== 3/4 embed dylibs + arch gate =="
 mkdir -p "$APP/Frameworks"
+# XPF 偏移源：kernelcache 必须随包，否则 offsets.m 只认 Documents/kernelcache，
+# 装机后没有任何通道能把 18.8 MB 文件推进容器（house_arrest 在 Wi-Fi 下不可用）。
+if [ -f "UU加速器/kernelcache" ]; then
+  cp "UU加速器/kernelcache" "$APP/kernelcache"
+elif [ -f "../.tmp_kc/kc_pulled" ]; then
+  cp "../.tmp_kc/kc_pulled" "$APP/kernelcache"
+  echo "kernelcache: seeded from ../.tmp_kc/kc_pulled"
+else
+  echo "ERROR: kernelcache missing — offsets will fail at runtime (put IMG4 at UU加速器/kernelcache)" >&2
+  exit 1
+fi
+ls -l "$APP/kernelcache"
 for LIB in libKXP HUDSpringBoard; do
   SRC="Kernel/build/kxp/$LIB.dylib"
   [ -f "$SRC" ] || { echo "MISSING: $SRC (KXP build did not produce it)" >&2; exit 1; }
