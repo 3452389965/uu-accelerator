@@ -179,6 +179,11 @@ final class OverlayController {
         UULOG(.info, "[UU-WIN]", "installed wild window level=%.1f pid=%d elapsed=%.3fs",
               level, SBHost.shared.pid, CFAbsoluteTimeGetCurrent() - installT0)
 
+        // 宿主侧关自动熄屏：App 退后台后自己的 isIdleTimerDisabled 失效，
+        // 30s 后整机熄屏 → 球与绘制看不见、截图全黑（04:01 实测）。
+        let idleOK = overlay.setSpringBoardIdleTimerDisabled(true)
+        UULOG(.info, "[UU-WIN]", "sb idleTimer disabled=%d", idleOK ? 1 : 0)
+
         guard SBHost.shared.hostStillAlive() else {
             UULOG(.error, "[UU-WIN]", "host died during install pid=%d", SBHost.shared.pid)
             return rollback(.hostNotFound, stage: "postcheck")

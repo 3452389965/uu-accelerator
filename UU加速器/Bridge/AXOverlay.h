@@ -66,6 +66,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 绘制总开关：bits==0 时收起，不销毁 view。
 - (void)setDrawVisible:(BOOL)visible;
 
+/// SpringBoard 侧关自动熄屏：App 退后台后仍保持屏幕常亮。
+/// App 自己的 isIdleTimerDisabled 只在 didBecomeActive 生效，进后台即失效，
+/// 30s 后整机熄屏 → dvt screenshot 全黑、球与绘制看不见（真机 04:01 复现）。
+- (BOOL)setSpringBoardIdleTimerDisabled:(BOOL)disabled;
+
 /// 取一次面板点击（host 本地坐标，1x）。没有点击返回 NO。
 - (BOOL)takePanelTapPoint:(CGPoint *)out;
 

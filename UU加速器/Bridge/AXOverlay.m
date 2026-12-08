@@ -786,7 +786,11 @@ static const uint64_t  kAXIconScratch = 0x3500;
 /// 绘制层贴图：与面板同一套「远程写页 → NSData → UIImage → UIImageView」，
 /// 但用独立的 1MB 匿名页，避免和面板贴图互相覆盖；视图插到 _canvas 最底层。
 - (BOOL)updateDrawTexture:(NSData *)png size:(CGSize)size {
-    if (!_rc || !_canvas || png.length == 0) return NO;
+    if (!_rc || !_canvas || png.length == 0) {
+        AXBridgeLog(@"[UU-DRAW]", @"texture skip rc=%p canvas=0x%llx len=%lu",
+                    _rc, _canvas, (unsigned long)png.length);
+        return NO;
+    }
     static uint64_t sDrawMem = 0;
     static uint64_t sDrawCap = 0;
     if (!sDrawMem) {
@@ -841,6 +845,25 @@ static const uint64_t  kAXIconScratch = 0x3500;
     if (!_drawIV) return;
     [self setBool:!visible on:_drawIV selector:"setHidden:"];
     AXBridgeLog(@"[UU-DRAW]", @"draw visible=%d iv=0x%llx", visible ? 1 : 0, _drawIV);
+}
+
+/// SpringBoard 侧关自动熄屏。App 退后台后自身 isIdleTimerDisabled 失效，
+/// 必须让宿主进程把 idle timer 关掉，否则 30s 后整机熄屏。
+- (BOOL)setSpringBoardIdleTimerDisabled:(BOOL)disabled {
+    if (!_rc) {
+        AXBridgeLog(@"[UU-WIN]", @"idleTimer skip: rc nil");
+        return NO;
+    }
+    uint64_t app = [self msg:[self clsFor:"UIApplication"] sel:"sharedApplication"
+                          a0:0 a1:0 a2:0 a3:0];
+    if (!app) {
+        AXBridgeLog(@"[UU-WIN]", @"idleTimer: sharedApplication nil");
+        return NO;
+    }
+    [self setBool:disabled on:app selector:"setIdleTimerDisabled:"];
+    AXBridgeLog(@"[UU-WIN]", @"idleTimer disabled=%d app=0x%llx",
+                disabled ? 1 : 0, app);
+    return YES;
 }
 
 /// 取一次面板点击（host 本地坐标），取完清空数组。
