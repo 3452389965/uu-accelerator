@@ -372,6 +372,19 @@ final class OverlayController {
         }
     }
 
+    /// 真机自动化入口：UU_AUTOPANEL 脚本直接派发面板动作，绕开手指点击。
+    /// action 0 = 点球（展开/收起）；1..5 = 面板菜单项（与 poll 回传同一条 rcQueue）。
+    func firePanelAction(_ action: Int32) {
+        rcQueue.async { [weak self] in
+            guard let self else { return }
+            if action == 0 {
+                self.togglePanelInline()
+            } else {
+                UUChainDriver.shared.handlePanelAction(action)
+            }
+        }
+    }
+
     /// 必须跑在 rcQueue。手势轮询与 HID 两条来源可能同时命中，250ms 去重。
     private func togglePanelInline() {
         let now = Date().timeIntervalSince1970

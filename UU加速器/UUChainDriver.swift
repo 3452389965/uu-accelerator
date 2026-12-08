@@ -313,9 +313,29 @@ final class UUChainDriver: ExecutionChainDriving {
         UUBackgroundKeepAlive.shared.start()
         emit(.completed, nil)
         UULOG(.info, "[UU-ACCEL]", "sid=%@ success game=%@", sid, game.name)
+        scheduleAutoPanelIfRequested()
         lock.lock()
         runningGames.remove(game.id)
         lock.unlock()
+    }
+
+    /// 真机自动化：UU_AUTOPANEL=0,1,5 → 加速完成后每 3s 依次派发面板动作。
+    /// 0 = 点球展开面板；1 = 绘制功能；2 = 过直播；3 = 退出自身；4 = 退出游戏；5 = 退出HUD。
+    /// 用于无 HID 注入通道（Wi-Fi + 无 idb）时验证菜单链路，不改变正常点击路径。
+    private func scheduleAutoPanelIfRequested() {
+        guard let raw = ProcessInfo.processInfo.environment["UU_AUTOPANEL"], !raw.isEmpty else { return }
+        let actions = raw.split(separator: ",").compactMap {
+            Int($0.trimmingCharacters(in: .whitespaces))
+        }
+        guard !actions.isEmpty else { return }
+        UULOG(.info, "[UU-MENU]", "autopanel script=%@ count=%d", raw, actions.count)
+        for (idx, action) in actions.enumerated() {
+            let delay = 3.0 + Double(idx) * 3.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                UULOG(.info, "[UU-MENU]", "autopanel fire action=%d delay=%.1fs", action, delay)
+                OverlayController.shared.firePanelAction(Int32(action))
+            }
+        }
     }
 
     private func finishFailed(game: Game, error: NSError, onStage: @escaping (Game, AccelStage, String?) -> Void) {

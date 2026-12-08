@@ -37,6 +37,20 @@ struct ContentView: View {
     /// 并自动点一次「加速」，让 CI 安装后的验证不需要人工点按。
     /// 文件内容为空或未知 id 时使用第一张卡；读取后立即删除，避免下次误触发。
     private func consumeAutostartMarker() {
+        // 首选环境变量入口：dvt launch --env UU_AUTOSTART=wzry。
+        // Wi-Fi 下 house_arrest（apps push/pull）持续 Connection was terminated，
+        // 写不进 Documents，所以装机后的自动化必须能从启动环境里拿目标。
+        if let env = ProcessInfo.processInfo.environment["UU_AUTOSTART"] {
+            let wanted = env.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !wanted.isEmpty {
+                let game = Game.all.first(where: { $0.id == wanted }) ?? Game.all[0]
+                UULOG(.info, "[UU-APP]", "autostart env game=%@", game.id)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    state.toggle(game)
+                }
+                return
+            }
+        }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
         guard let docs = docs else { return }
         let marker = docs.appendingPathComponent("uu_autostart")
