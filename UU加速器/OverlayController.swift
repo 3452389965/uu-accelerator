@@ -466,10 +466,12 @@ final class OverlayController {
             (CGPoint(x: 60, y: 171), "nav.settings"),
             (CGPoint(x: 300, y: 48), "slider.skillSize"),
             (CGPoint(x: 60, y: 257), "nav.theme"),
+            (CGPoint(x: 200, y: 36), "theme.followOff"),
+            (CGPoint(x: 200, y: 36), "theme.followOn"),
             (CGPoint(x: 60, y: 85), "nav.draw"),
         ]
         for (i, item) in taps.enumerated() {
-            rcQueue.asyncAfter(deadline: .now() + 2.5 * Double(i + 1)) { [weak self] in
+            rcQueue.asyncAfter(deadline: .now() + 3.0 * Double(i + 1)) { [weak self] in
                 guard let self else { return }
                 let hit = UUControlPanel.shared.handleTap(item.0)
                 UULOG(.info, "[UU-PANEL]", "demo %@ hit=%@", item.1, String(describing: hit))
@@ -642,12 +644,15 @@ final class UUControlPanel {
 
     private(set) var page: Page = .draw
     private(set) var advTab = 0
-    private(set) var themeIndex = 0
+    private(set) var themeIndex = -1
     private(set) var captureOff = true
     private(set) var pickMode = false
     private(set) var killPoint: CGPoint?
+    /// 默认跟随 UU 加速器 App 的浅色背景；关掉回 AX 深色。
+    private(set) var followsApp = true
 
     private(set) var toggles: [String: Bool] = [
+        "跟随 UU 加速器": true,
         "小地图绘制": true, "小地图血量": true, "小地图回城": true,
         "小地图野怪": true, "小地图兵线": true,
         "召唤师技能": true, "大地图射线": true, "大地图方框": false, "大地图头像": true,
@@ -674,37 +679,122 @@ final class UUControlPanel {
     private let cw: CGFloat = 413
     private let barY: CGFloat = 334
 
-    // 配色（与 AX 1.6.0 截图取色一致）
-    private let cBg = UIColor(red: 0.051, green: 0.051, blue: 0.071, alpha: 1)
-    private let cSide = UIColor(red: 0.063, green: 0.063, blue: 0.094, alpha: 1)
-    private let cCard = UIColor(red: 0.086, green: 0.086, blue: 0.122, alpha: 1)
-    private let cCardBd = UIColor(red: 0.165, green: 0.165, blue: 0.227, alpha: 1)
-    private let cBorder = UIColor(red: 0.227, green: 0.227, blue: 0.306, alpha: 1)
-    private let cPill = UIColor(red: 0.118, green: 0.102, blue: 0.173, alpha: 1)
-    private let cPillBd = UIColor(red: 0.376, green: 0.282, blue: 0.784, alpha: 1)
-    private let cText = UIColor(red: 0.910, green: 0.910, blue: 0.949, alpha: 1)
-    private let cSub = UIColor(red: 0.588, green: 0.588, blue: 0.667, alpha: 1)
-    private let cFaint = UIColor(red: 0.431, green: 0.431, blue: 0.510, alpha: 1)
-    private let cAcc = UIColor(red: 0.486, green: 0.361, blue: 1.0, alpha: 1)
-    private let cNavOn = UIColor(red: 0.227, green: 0.165, blue: 0.470, alpha: 1)
-    private let cRed = UIColor(red: 1.0, green: 0.302, blue: 0.416, alpha: 1)
-    private let cRedBd = UIColor(red: 0.431, green: 0.235, blue: 0.275, alpha: 1)
-    private let cTab = UIColor(red: 0.102, green: 0.102, blue: 0.141, alpha: 1)
-    private let cBtn = UIColor(red: 0.133, green: 0.133, blue: 0.180, alpha: 1)
-    private let cBtnBd = UIColor(red: 0.275, green: 0.275, blue: 0.361, alpha: 1)
-    private let cExitBg = UIColor(red: 0.157, green: 0.071, blue: 0.102, alpha: 1)
-    private let cExitBd = UIColor(red: 0.471, green: 0.157, blue: 0.235, alpha: 1)
-    private let cField = UIColor(red: 0.094, green: 0.094, blue: 0.133, alpha: 1)
-    private let cFieldBd = UIColor(red: 0.235, green: 0.235, blue: 0.306, alpha: 1)
     private let themeColors: [UIColor] = [
         UIColor(red: 0.235, green: 0.470, blue: 1.0, alpha: 1),
         UIColor(red: 0.549, green: 0.353, blue: 1.0, alpha: 1),
-        UIColor(red: 0.235, green: 0.784, blue: 0.863, alpha: 1),
+        UIColor(red: 0.071, green: 0.663, blue: 0.722, alpha: 1),
         UIColor(red: 0.275, green: 0.784, blue: 0.510, alpha: 1),
         UIColor(red: 0.941, green: 0.588, blue: 0.235, alpha: 1),
         UIColor(red: 0.922, green: 0.314, blue: 0.353, alpha: 1),
         UIColor(red: 0.941, green: 0.470, blue: 0.745, alpha: 1),
     ]
+
+    // MARK: 调色板
+
+    private struct Palette {
+        let bgTop: UIColor
+        let bgMid: UIColor
+        let bgBottom: UIColor
+        let glowTeal: UIColor
+        let glowGreen: UIColor
+        let side: UIColor
+        let card: UIColor
+        let cardBd: UIColor
+        let border: UIColor
+        let pill: UIColor
+        let pillBd: UIColor
+        let pillBdOff: UIColor
+        let text: UIColor
+        let sub: UIColor
+        let faint: UIColor
+        let acc: UIColor
+        let navOn: UIColor
+        let red: UIColor
+        let redBd: UIColor
+        let tab: UIColor
+        let btn: UIColor
+        let btnBd: UIColor
+        let exitBg: UIColor
+        let exitBd: UIColor
+        let field: UIColor
+        let fieldBd: UIColor
+        let checkFill: UIColor
+        let checkBd: UIColor
+        let knob: UIColor
+        let track: UIColor
+    }
+
+    /// 与 ContentView.AmbientBackground 同源：浅色纵向渐变 + 青/绿两团柔光。
+    private static let uuPalette = Palette(
+        bgTop: UIColor(red: 0.984, green: 0.992, blue: 0.996, alpha: 1),
+        bgMid: UIColor(red: 0.949, green: 0.973, blue: 0.980, alpha: 1),
+        bgBottom: UIColor(red: 0.918, green: 0.957, blue: 0.949, alpha: 1),
+        glowTeal: UIColor(red: 0.737, green: 0.914, blue: 0.937, alpha: 1),
+        glowGreen: UIColor(red: 0.851, green: 0.945, blue: 0.690, alpha: 1),
+        side: UIColor(red: 1, green: 1, blue: 1, alpha: 0.80),
+        card: UIColor(red: 1, green: 1, blue: 1, alpha: 0.90),
+        cardBd: UIColor(red: 0.886, green: 0.929, blue: 0.941, alpha: 1),
+        border: UIColor(red: 0.835, green: 0.898, blue: 0.914, alpha: 1),
+        pill: UIColor(red: 1, green: 1, blue: 1, alpha: 0.95),
+        pillBd: UIColor(red: 0.071, green: 0.663, blue: 0.722, alpha: 1),
+        pillBdOff: UIColor(red: 0.851, green: 0.902, blue: 0.918, alpha: 1),
+        text: UIColor(red: 0.086, green: 0.137, blue: 0.165, alpha: 1),
+        sub: UIColor(red: 0.392, green: 0.467, blue: 0.498, alpha: 1),
+        faint: UIColor(red: 0.545, green: 0.604, blue: 0.631, alpha: 1),
+        acc: UIColor(red: 0.071, green: 0.663, blue: 0.722, alpha: 1),
+        navOn: UIColor(red: 0.882, green: 0.957, blue: 0.965, alpha: 1),
+        red: UIColor(red: 0.784, green: 0.259, blue: 0.353, alpha: 1),
+        redBd: UIColor(red: 0.941, green: 0.788, blue: 0.812, alpha: 1),
+        tab: UIColor(red: 0.937, green: 0.961, blue: 0.965, alpha: 1),
+        btn: UIColor(red: 0.953, green: 0.973, blue: 0.976, alpha: 1),
+        btnBd: UIColor(red: 0.847, green: 0.902, blue: 0.918, alpha: 1),
+        exitBg: UIColor(red: 0.992, green: 0.933, blue: 0.945, alpha: 1),
+        exitBd: UIColor(red: 0.949, green: 0.776, blue: 0.804, alpha: 1),
+        field: UIColor(red: 0.969, green: 0.980, blue: 0.984, alpha: 1),
+        fieldBd: UIColor(red: 0.863, green: 0.910, blue: 0.922, alpha: 1),
+        checkFill: UIColor(red: 0.071, green: 0.663, blue: 0.722, alpha: 1),
+        checkBd: UIColor(red: 0.686, green: 0.765, blue: 0.788, alpha: 1),
+        knob: UIColor.white,
+        track: UIColor(red: 0.863, green: 0.914, blue: 0.925, alpha: 1)
+    )
+
+    private static let axPalette = Palette(
+        bgTop: UIColor(red: 0.051, green: 0.051, blue: 0.071, alpha: 1),
+        bgMid: UIColor(red: 0.051, green: 0.051, blue: 0.071, alpha: 1),
+        bgBottom: UIColor(red: 0.051, green: 0.051, blue: 0.071, alpha: 1),
+        glowTeal: UIColor(red: 0.051, green: 0.051, blue: 0.071, alpha: 1),
+        glowGreen: UIColor(red: 0.051, green: 0.051, blue: 0.071, alpha: 1),
+        side: UIColor(red: 0.063, green: 0.063, blue: 0.094, alpha: 1),
+        card: UIColor(red: 0.086, green: 0.086, blue: 0.122, alpha: 1),
+        cardBd: UIColor(red: 0.165, green: 0.165, blue: 0.227, alpha: 1),
+        border: UIColor(red: 0.227, green: 0.227, blue: 0.306, alpha: 1),
+        pill: UIColor(red: 0.118, green: 0.102, blue: 0.173, alpha: 1),
+        pillBd: UIColor(red: 0.376, green: 0.282, blue: 0.784, alpha: 1),
+        pillBdOff: UIColor(red: 0.235, green: 0.220, blue: 0.314, alpha: 1),
+        text: UIColor(red: 0.910, green: 0.910, blue: 0.949, alpha: 1),
+        sub: UIColor(red: 0.588, green: 0.588, blue: 0.667, alpha: 1),
+        faint: UIColor(red: 0.431, green: 0.431, blue: 0.510, alpha: 1),
+        acc: UIColor(red: 0.486, green: 0.361, blue: 1.0, alpha: 1),
+        navOn: UIColor(red: 0.227, green: 0.165, blue: 0.470, alpha: 1),
+        red: UIColor(red: 1.0, green: 0.302, blue: 0.416, alpha: 1),
+        redBd: UIColor(red: 0.431, green: 0.235, blue: 0.275, alpha: 1),
+        tab: UIColor(red: 0.102, green: 0.102, blue: 0.141, alpha: 1),
+        btn: UIColor(red: 0.133, green: 0.133, blue: 0.180, alpha: 1),
+        btnBd: UIColor(red: 0.275, green: 0.275, blue: 0.361, alpha: 1),
+        exitBg: UIColor(red: 0.157, green: 0.071, blue: 0.102, alpha: 1),
+        exitBd: UIColor(red: 0.471, green: 0.157, blue: 0.235, alpha: 1),
+        field: UIColor(red: 0.094, green: 0.094, blue: 0.133, alpha: 1),
+        fieldBd: UIColor(red: 0.235, green: 0.235, blue: 0.306, alpha: 1),
+        checkFill: UIColor(red: 0.275, green: 0.204, blue: 0.588, alpha: 1),
+        checkBd: UIColor(red: 0.353, green: 0.353, blue: 0.431, alpha: 1),
+        knob: UIColor(red: 0.941, green: 0.941, blue: 1, alpha: 1),
+        track: UIColor(red: 0.173, green: 0.157, blue: 0.259, alpha: 1)
+    )
+
+    private var pal: Palette { followsApp ? Self.uuPalette : Self.axPalette }
+    private var accent: UIColor {
+        (themeIndex >= 0 && themeIndex < themeColors.count) ? themeColors[themeIndex] : pal.acc
+    }
 
     // MARK: 命中测试
 
@@ -725,12 +815,17 @@ final class UUControlPanel {
         case .toggle(let key):
             guard let v = toggles[key] else { return .none }
             toggles[key] = !v
+            if key == "跟随 UU 加速器" {
+                followsApp = toggles[key] == true
+                UULOG(.info, "[UU-PANEL]", "follow app = %d", followsApp ? 1 : 0)
+            }
             UULOG(.info, "[UU-PANEL]", "toggle %@ = %d", key, toggles[key] == true ? 1 : 0)
         case .tab(let i):
             guard advTab != i else { return .none }
             advTab = i
         case .theme(let i):
             themeIndex = i
+            UULOG(.info, "[UU-PANEL]", "theme index=%d", i)
         case .pickPoint:
             pickMode = true
             UULOG(.info, "[UU-PANEL]", "pick point armed")
@@ -786,17 +881,21 @@ final class UUControlPanel {
                 }
             }
         case .theme:
+            if CGRect(x: 144, y: 24, width: 300, height: 26).contains(p) {
+                return .toggle("跟随 UU 加速器")
+            }
             for i in 0..<themeNames.count {
                 let x = 144 + CGFloat(i % 4) * 96
-                let y = 44 + CGFloat(i / 4) * 34
+                let y = 98 + CGFloat(i / 4) * 32
                 if CGRect(x: x, y: y, width: 84, height: 26).contains(p) {
                     return .theme(i)
                 }
             }
-            let rows: [(String, CGFloat)] = [("色相", 120), ("饱和度", 166), ("亮度", 212)]
-            for (name, y) in rows where CGRect(x: 144, y: y + 22, width: 352, height: 16).contains(p) {
+            let rows: [(String, CGFloat)] = [("色相", 160), ("饱和度", 192), ("亮度", 224)]
+            for (name, y) in rows where CGRect(x: 144, y: y + 16, width: 352, height: 18).contains(p) {
                 return .slider(name, max(0, min(1, (p.x - 144) / 352)))
             }
+            if CGRect(x: 144, y: 262, width: 172, height: 26).contains(p) { return .theme(-1) }
         case .about:
             if CGRect(x: 144, y: 128, width: 140, height: 26).contains(p) { return .tab(3) }
         }
@@ -827,61 +926,73 @@ final class UUControlPanel {
     }
 
     private func draw(in cg: CGContext) {
+        let p = pal
         cg.setShouldAntialias(true)
 
-        // 外框
-        fill(cg, CGRect(x: 0, y: 0, width: W, height: H), radius: 14, color: cBg)
-        stroke(cg, CGRect(x: 0.5, y: 0.5, width: W - 1, height: H - 1), radius: 14, color: cBorder)
+        // 背景：跟随 App 时用 AmbientBackground 同款渐变 + 柔光
+        if followsApp {
+            ambientBackground(cg)
+        } else {
+            fill(cg, CGRect(x: 0, y: 0, width: W, height: H), radius: 14, color: p.bgTop)
+        }
+        stroke(cg, CGRect(x: 0.5, y: 0.5, width: W - 1, height: H - 1), radius: 14, color: p.border)
 
         // 侧栏（左圆角）
         let side = UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: sideW, height: H),
                                 byRoundingCorners: [.topLeft, .bottomLeft],
                                 cornerRadii: CGSize(width: 14, height: 14))
-        cSide.setFill()
+        p.side.setFill()
         side.fill()
+        if followsApp {
+            cg.setStrokeColor(p.border.cgColor)
+            cg.setLineWidth(0.5)
+            cg.move(to: CGPoint(x: sideW, y: 14))
+            cg.addLine(to: CGPoint(x: sideW, y: H - 14))
+            cg.strokePath()
+        }
 
         // logo
-        fill(cg, CGRect(x: 12, y: 12, width: 44, height: 44), radius: 11, color: cAcc)
+        fill(cg, CGRect(x: 12, y: 12, width: 44, height: 44), radius: 11, color: p.acc)
         text(cg, "UU", CGPoint(x: 34, y: 34), 14, .white, bold: true, center: true, centerY: true)
-        text(cg, "UU 加速器", CGPoint(x: 64, y: 17), 11, cText, bold: true)
-        text(cg, "CONTROL", CGPoint(x: 64, y: 35), 7, cSub)
+        text(cg, "UU 加速器", CGPoint(x: 64, y: 17), 11, p.text, bold: true)
+        text(cg, "CONTROL", CGPoint(x: 64, y: 35), 7, p.sub)
 
         // 导航
         for (i, name) in navNames.enumerated() {
             let y = 69 + CGFloat(i) * 43
             let on = i == page.rawValue
+            let tint = on ? (followsApp ? accent : p.text) : p.sub
             if on {
-                fill(cg, CGRect(x: 8, y: y, width: 104, height: 32), radius: 8, color: cNavOn)
-                stroke(cg, CGRect(x: 8.5, y: y + 0.5, width: 103, height: 31), radius: 8, color: cPillBd)
-                fill(cg, CGRect(x: 8, y: y + 7, width: 3, height: 18), radius: 1.5, color: cAcc)
+                fill(cg, CGRect(x: 8, y: y, width: 104, height: 32), radius: 8, color: p.navOn)
+                stroke(cg, CGRect(x: 8.5, y: y + 0.5, width: 103, height: 31), radius: 8, color: accent)
+                fill(cg, CGRect(x: 8, y: y + 7, width: 3, height: 18), radius: 1.5, color: accent)
             }
             fill(cg, CGRect(x: 14, y: y + 4, width: 24, height: 24), radius: 7,
-                 color: on ? cNavOn : cCard)
+                 color: on ? p.navOn : p.card)
             stroke(cg, CGRect(x: 14.5, y: y + 4.5, width: 23, height: 23), radius: 7,
-                   color: on ? cPillBd : cCardBd)
-            navIcon(cg, i, 20, y + 16, on ? cText : cSub)
-            text(cg, name, CGPoint(x: 46, y: y + 16), 9.5, on ? cText : cSub,
-                 bold: on, centerY: true)
+                   color: on ? accent : p.cardBd)
+            navIcon(cg, i, 20, y + 16, tint)
+            text(cg, name, CGPoint(x: 46, y: y + 16), 9.5, tint, bold: on, centerY: true)
         }
-        text(cg, "VERSION 1.6.0", CGPoint(x: 14, y: 340), 7, cFaint)
+        text(cg, "VERSION 1.6.0", CGPoint(x: 14, y: 340), 7, p.faint)
 
         // 底栏（只在内容区，侧栏贯通到底）
-        cg.setFillColor(cSide.cgColor)
+        cg.setFillColor(p.side.cgColor)
         cg.fill(CGRect(x: sideW, y: barY, width: W - sideW, height: H - barY))
-        cg.setStrokeColor(cBorder.cgColor)
+        cg.setStrokeColor(p.border.cgColor)
         cg.setLineWidth(0.5)
         cg.move(to: CGPoint(x: sideW, y: barY))
         cg.addLine(to: CGPoint(x: W, y: barY))
         cg.strokePath()
 
-        text(cg, "UU 加速器 · CONTROL PANEL", CGPoint(x: cx, y: 347), 7.5, cSub, centerY: true)
-        fill(cg, CGRect(x: 398, y: 337, width: 88, height: 20), radius: 5, color: cBtn)
-        stroke(cg, CGRect(x: 398.5, y: 337.5, width: 87, height: 19), radius: 5, color: cBtnBd)
+        text(cg, "UU 加速器 · CONTROL PANEL", CGPoint(x: cx, y: 347), 7.5, p.sub, centerY: true)
+        fill(cg, CGRect(x: 398, y: 337, width: 88, height: 20), radius: 5, color: p.btn)
+        stroke(cg, CGRect(x: 398.5, y: 337.5, width: 87, height: 19), radius: 5, color: p.btnBd)
         text(cg, captureOff ? "过直播-关" : "过直播-开",
-             CGPoint(x: 442, y: 347), 8, cText, center: true, centerY: true)
-        fill(cg, CGRect(x: 494, y: 337, width: 51, height: 20), radius: 5, color: cExitBg)
-        stroke(cg, CGRect(x: 494.5, y: 337.5, width: 50, height: 19), radius: 5, color: cExitBd)
-        text(cg, "退出 HUD", CGPoint(x: 519.5, y: 347), 8, cRed, center: true, centerY: true)
+             CGPoint(x: 442, y: 347), 8, p.text, center: true, centerY: true)
+        fill(cg, CGRect(x: 494, y: 337, width: 51, height: 20), radius: 5, color: p.exitBg)
+        stroke(cg, CGRect(x: 494.5, y: 337.5, width: 50, height: 19), radius: 5, color: p.exitBd)
+        text(cg, "退出 HUD", CGPoint(x: 519.5, y: 347), 8, p.red, center: true, centerY: true)
 
         switch page {
         case .draw:     drawDrawPage(cg)
@@ -890,6 +1001,35 @@ final class UUControlPanel {
         case .about:    drawAboutPage(cg)
         case .theme:    drawThemePage(cg)
         }
+    }
+
+    /// 与 ContentView.AmbientBackground 一致：三色纵向渐变 + 左上青、右下绿两团柔光。
+    private func ambientBackground(_ cg: CGContext) {
+        let p = pal
+        let space = CGColorSpaceCreateDeviceRGB()
+        let clip = UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: W, height: H), cornerRadius: 14)
+        cg.saveGState()
+        clip.addClip()
+        if let g = CGGradient(colorsSpace: space,
+                              colors: [p.bgTop.cgColor, p.bgMid.cgColor, p.bgBottom.cgColor] as CFArray,
+                              locations: [0, 0.55, 1]) {
+            cg.drawLinearGradient(g, start: CGPoint(x: 0, y: 0),
+                                  end: CGPoint(x: 0, y: H), options: [])
+        }
+        radialGlow(cg, center: CGPoint(x: 30, y: -30), radius: 210, color: p.glowTeal, alpha: 0.55)
+        radialGlow(cg, center: CGPoint(x: 520, y: 390), radius: 200, color: p.glowGreen, alpha: 0.45)
+        cg.restoreGState()
+    }
+
+    private func radialGlow(_ cg: CGContext, center: CGPoint, radius: CGFloat,
+                            color: UIColor, alpha: CGFloat) {
+        let space = CGColorSpaceCreateDeviceRGB()
+        let c0 = color.withAlphaComponent(alpha).cgColor
+        let c1 = color.withAlphaComponent(0).cgColor
+        guard let g = CGGradient(colorsSpace: space, colors: [c0, c1] as CFArray,
+                                 locations: [0, 1]) else { return }
+        cg.drawRadialGradient(g, startCenter: center, startRadius: 0,
+                              endCenter: center, endRadius: radius, options: [])
     }
 
     private func drawDrawPage(_ cg: CGContext) {
@@ -904,93 +1044,109 @@ final class UUControlPanel {
     }
 
     private func drawAdvancedPage(_ cg: CGContext) {
+        let p = pal
         let tabs = ["自动功能", "人物视野"]
         for i in 0..<2 {
             let x = cx + CGFloat(i) * 209
             fill(cg, CGRect(x: x, y: 12, width: 204, height: 32), radius: 8,
-                 color: advTab == i ? cAcc : cTab)
+                 color: advTab == i ? accent : p.tab)
             if advTab != i {
-                stroke(cg, CGRect(x: x + 0.5, y: 12.5, width: 203, height: 31), radius: 8, color: cCardBd)
+                stroke(cg, CGRect(x: x + 0.5, y: 12.5, width: 203, height: 31), radius: 8, color: p.cardBd)
             }
             text(cg, tabs[i], CGPoint(x: x + 102, y: 28), 9.5,
-                 advTab == i ? .white : cSub, bold: advTab == i, center: true, centerY: true)
+                 advTab == i ? .white : p.sub, bold: advTab == i, center: true, centerY: true)
         }
 
         if advTab == 0 {
-            fill(cg, CGRect(x: cx, y: 56, width: cw, height: 64), radius: 10, color: cCard)
-            stroke(cg, CGRect(x: cx + 0.5, y: 56.5, width: cw - 1, height: 63), radius: 10, color: cRedBd)
+            fill(cg, CGRect(x: cx, y: 56, width: cw, height: 64), radius: 10, color: p.card)
+            stroke(cg, CGRect(x: cx + 0.5, y: 56.5, width: cw - 1, height: 63), radius: 10, color: p.redBd)
             checkbox(cg, CGPoint(x: 146, y: 72), toggles["斩杀敌人"] == true)
-            text(cg, "斩杀敌人", CGPoint(x: 168, y: 72), 10, cText, bold: true)
-            text(cg, "精准自动计算血量并给敌人最终一击", CGPoint(x: 168, y: 92), 8, cSub)
+            text(cg, "斩杀敌人", CGPoint(x: 168, y: 72), 10, p.text, bold: true)
+            text(cg, "精准自动计算血量并给敌人最终一击", CGPoint(x: 168, y: 92), 8, p.sub)
 
-            fill(cg, CGRect(x: cx, y: 132, width: cw, height: 100), radius: 10, color: cCard)
-            stroke(cg, CGRect(x: cx + 0.5, y: 132.5, width: cw - 1, height: 99), radius: 10, color: cCardBd)
-            fill(cg, CGRect(x: cx + 10, y: 146, width: 3, height: 18), radius: 1.5, color: cAcc)
-            text(cg, "斩杀坐标设置", CGPoint(x: 168, y: 144), 10, cText, bold: true)
-            text(cg, "点击屏幕记录终结位置", CGPoint(x: 168, y: 162), 8, cSub)
+            fill(cg, CGRect(x: cx, y: 132, width: cw, height: 100), radius: 10, color: p.card)
+            stroke(cg, CGRect(x: cx + 0.5, y: 132.5, width: cw - 1, height: 99), radius: 10, color: p.cardBd)
+            fill(cg, CGRect(x: cx + 10, y: 146, width: 3, height: 18), radius: 1.5, color: accent)
+            text(cg, "斩杀坐标设置", CGPoint(x: 168, y: 144), 10, p.text, bold: true)
+            text(cg, "点击屏幕记录终结位置", CGPoint(x: 168, y: 162), 8, p.sub)
             fill(cg, CGRect(x: 156, y: 180, width: 132, height: 24), radius: 6,
-                 color: pickMode ? cRed : cAcc)
+                 color: pickMode ? p.red : accent)
             text(cg, pickMode ? "请点击屏幕…" : "设置坐标",
                  CGPoint(x: 222, y: 192), 9, .white, bold: true, center: true, centerY: true)
-            fill(cg, CGRect(x: 296, y: 180, width: 236, height: 24), radius: 6, color: cField)
-            stroke(cg, CGRect(x: 296.5, y: 180.5, width: 235, height: 23), radius: 6, color: cFieldBd)
+            fill(cg, CGRect(x: 296, y: 180, width: 236, height: 24), radius: 6, color: p.field)
+            stroke(cg, CGRect(x: 296.5, y: 180.5, width: 235, height: 23), radius: 6, color: p.fieldBd)
             let val = killPoint.map { String(format: "%.0f, %.0f", $0.x, $0.y) } ?? "未设置"
-            text(cg, val, CGPoint(x: 414, y: 192), 9, killPoint == nil ? cSub : cText,
+            text(cg, val, CGPoint(x: 414, y: 192), 9, killPoint == nil ? p.sub : p.text,
                  center: true, centerY: true)
         } else {
             let items = [("自身视野暴露点(兵线)", "自身暴露给敌方兵线"),
                          ("自身视野暴露点(敌人)", "自身暴露给敌方英雄")]
             for (i, item) in items.enumerated() {
                 let x = cx + CGFloat(i) * 213
-                fill(cg, CGRect(x: x, y: 56, width: 200, height: 76), radius: 8, color: cCard)
-                stroke(cg, CGRect(x: x + 0.5, y: 56.5, width: 199, height: 75), radius: 8, color: cCardBd)
+                fill(cg, CGRect(x: x, y: 56, width: 200, height: 76), radius: 8, color: p.card)
+                stroke(cg, CGRect(x: x + 0.5, y: 56.5, width: 199, height: 75), radius: 8, color: p.cardBd)
                 checkbox(cg, CGPoint(x: x + 12, y: 70), toggles[item.0] == true)
-                text(cg, item.0, CGPoint(x: x + 34, y: 70), 9, cText)
-                text(cg, item.1, CGPoint(x: x + 12, y: 104), 7.5, cSub)
+                text(cg, item.0, CGPoint(x: x + 34, y: 70), 9, p.text)
+                text(cg, item.1, CGPoint(x: x + 12, y: 104), 7.5, p.sub)
             }
-            fill(cg, CGRect(x: cx, y: 144, width: cw, height: 80), radius: 8, color: cCard)
-            stroke(cg, CGRect(x: cx + 0.5, y: 144.5, width: cw - 1, height: 79), radius: 8, color: cCardBd)
+            fill(cg, CGRect(x: cx, y: 144, width: cw, height: 80), radius: 8, color: p.card)
+            stroke(cg, CGRect(x: cx + 0.5, y: 144.5, width: cw - 1, height: 79), radius: 8, color: p.cardBd)
             checkbox(cg, CGPoint(x: 144, y: 158), toggles["小地图敌人视野"] == true)
-            text(cg, "小地图敌人视野", CGPoint(x: 166, y: 158), 10, cText, bold: true)
-            infoIcon(cg, CGPoint(x: 146, y: 188), cAcc)
-            text(cg, "头像亮表示暴露视野，头像暗表示处于视野盲区", CGPoint(x: 162, y: 183), 8, cSub)
+            text(cg, "小地图敌人视野", CGPoint(x: 166, y: 158), 10, p.text, bold: true)
+            infoIcon(cg, CGPoint(x: 146, y: 188), accent)
+            text(cg, "头像亮表示暴露视野，头像暗表示处于视野盲区", CGPoint(x: 162, y: 183), 8, p.sub)
         }
     }
 
     private func drawSettingsPage(_ cg: CGContext) {
+        let p = pal
         for (i, name) in sliderNames.enumerated() {
             let y = 12 + CGFloat(i) * 62
-            fill(cg, CGRect(x: cx, y: y, width: cw, height: 54), radius: 9, color: cCard)
-            stroke(cg, CGRect(x: cx + 0.5, y: y + 0.5, width: cw - 1, height: 53), radius: 9, color: cCardBd)
-            text(cg, name, CGPoint(x: 144, y: y + 9), 9.5, cText, bold: true)
-            fill(cg, CGRect(x: 496, y: y + 8, width: 36, height: 18), radius: 5, color: cPill)
-            stroke(cg, CGRect(x: 496.5, y: y + 8.5, width: 35, height: 17), radius: 5, color: cPillBd)
+            fill(cg, CGRect(x: cx, y: y, width: cw, height: 54), radius: 9, color: p.card)
+            stroke(cg, CGRect(x: cx + 0.5, y: y + 0.5, width: cw - 1, height: 53), radius: 9, color: p.cardBd)
+            text(cg, name, CGPoint(x: 144, y: y + 9), 9.5, p.text, bold: true)
+            fill(cg, CGRect(x: 496, y: y + 8, width: 36, height: 18), radius: 5, color: p.pill)
+            stroke(cg, CGRect(x: 496.5, y: y + 8.5, width: 35, height: 17), radius: 5, color: p.pillBd)
             text(cg, String(format: "%.0f", values[name] ?? 0),
-                 CGPoint(x: 514, y: y + 17), 8.5, cText, center: true, centerY: true)
+                 CGPoint(x: 514, y: y + 17), 8.5, p.text, center: true, centerY: true)
             slider(cg, x: 144, y: y + 36, w: 340, ratio: ratio(for: name))
         }
     }
 
     private func drawAboutPage(_ cg: CGContext) {
-        fill(cg, CGRect(x: cx, y: 12, width: cw, height: 300), radius: 10, color: cCard)
-        stroke(cg, CGRect(x: cx + 0.5, y: 12.5, width: cw - 1, height: 299), radius: 10, color: cCardBd)
-        text(cg, "UU 加速器  v1.6.0", CGPoint(x: 144, y: 28), 11, cText, bold: true)
+        let p = pal
+        fill(cg, CGRect(x: cx, y: 12, width: cw, height: 300), radius: 10, color: p.card)
+        stroke(cg, CGRect(x: cx + 0.5, y: 12.5, width: cw - 1, height: 299), radius: 10, color: p.cardBd)
+        text(cg, "UU 加速器  v1.6.0", CGPoint(x: 144, y: 28), 11, p.text, bold: true)
         let lines = ["本版本采用独立卡密认证", "请输入有效卡密完成激活",
                      "首次激活后开始计算有效期", "一张卡密仅限一台设备使用"]
         for (i, line) in lines.enumerated() {
-            text(cg, line, CGPoint(x: 144, y: 54 + CGFloat(i) * 16), 9, cSub)
+            text(cg, line, CGPoint(x: 144, y: 54 + CGFloat(i) * 16), 9, p.sub)
         }
-        fill(cg, CGRect(x: 144, y: 128, width: 140, height: 26), radius: 7, color: cAcc)
+        fill(cg, CGRect(x: 144, y: 128, width: 140, height: 26), radius: 7, color: accent)
         text(cg, "我已了解", CGPoint(x: 214, y: 141), 9, .white, bold: true, center: true, centerY: true)
     }
 
     private func drawThemePage(_ cg: CGContext) {
-        fill(cg, CGRect(x: cx, y: 12, width: cw, height: 300), radius: 10, color: cCard)
-        stroke(cg, CGRect(x: cx + 0.5, y: 12.5, width: cw - 1, height: 299), radius: 10, color: cCardBd)
-        text(cg, "菜单主题", CGPoint(x: 144, y: 22), 10.5, cText, bold: true)
+        let p = pal
+        fill(cg, CGRect(x: cx, y: 12, width: cw, height: 300), radius: 10, color: p.card)
+        stroke(cg, CGRect(x: cx + 0.5, y: 12.5, width: cw - 1, height: 299), radius: 10, color: p.cardBd)
+
+        // 跟随 App 开关
+        checkbox(cg, CGPoint(x: 146, y: 28), followsApp)
+        text(cg, "跟随 UU 加速器", CGPoint(x: 168, y: 28), 10, p.text, bold: true)
+        text(cg, "面板配色与 App 背景保持一致", CGPoint(x: 168, y: 48), 8, p.sub)
+
+        cg.setStrokeColor(p.cardBd.cgColor)
+        cg.setLineWidth(0.5)
+        cg.move(to: CGPoint(x: 144, y: 70))
+        cg.addLine(to: CGPoint(x: 533, y: 70))
+        cg.strokePath()
+
+        text(cg, "菜单主题", CGPoint(x: 144, y: 80), 10.5, p.text, bold: true)
         for (i, name) in themeNames.enumerated() {
             let x = 144 + CGFloat(i % 4) * 96
-            let y = 44 + CGFloat(i / 4) * 34
+            let y = 98 + CGFloat(i / 4) * 32
             fill(cg, CGRect(x: x, y: y, width: 84, height: 26), radius: 7, color: themeColors[i])
             if i == themeIndex {
                 stroke(cg, CGRect(x: x + 1, y: y + 1, width: 82, height: 24), radius: 6, color: .white, width: 1.5)
@@ -999,14 +1155,14 @@ final class UUControlPanel {
         }
         let rows: [(String, String, CGFloat)] = [("色相", "230°", 0.64), ("饱和度", "60%", 0.60), ("亮度", "95%", 0.95)]
         for (i, row) in rows.enumerated() {
-            let y = 120 + CGFloat(i) * 46
-            text(cg, row.0, CGPoint(x: 144, y: y + 6), 9, cText)
-            text(cg, row.1, CGPoint(x: 216, y: y + 6), 8.5, cSub)
-            slider(cg, x: 144, y: y + 26, w: 352, ratio: row.2)
+            let y = 160 + CGFloat(i) * 32
+            text(cg, row.0, CGPoint(x: 144, y: y + 4), 9, p.text)
+            text(cg, row.1, CGPoint(x: 216, y: y + 4), 8.5, p.sub)
+            slider(cg, x: 144, y: y + 20, w: 352, ratio: row.2)
         }
-        fill(cg, CGRect(x: 144, y: 262, width: 172, height: 26), radius: 7, color: cPill)
-        stroke(cg, CGRect(x: 144.5, y: 262.5, width: 171, height: 25), radius: 7, color: cPillBd)
-        text(cg, "恢复默认蓝色", CGPoint(x: 230, y: 275), 9, cText, center: true, centerY: true)
+        fill(cg, CGRect(x: 144, y: 262, width: 172, height: 26), radius: 7, color: p.pill)
+        stroke(cg, CGRect(x: 144.5, y: 262.5, width: 171, height: 25), radius: 7, color: p.pillBd)
+        text(cg, "恢复默认", CGPoint(x: 230, y: 275), 9, p.text, center: true, centerY: true)
     }
 
     private func valueSpan(_ name: String) -> CGFloat {
@@ -1053,25 +1209,26 @@ final class UUControlPanel {
     }
 
     private func section(_ cg: CGContext, _ r: CGRect, _ title: String) {
-        fill(cg, r, radius: 10, color: cCard)
-        stroke(cg, r.insetBy(dx: 0.5, dy: 0.5), radius: 10, color: cCardBd)
-        text(cg, title, CGPoint(x: r.minX + 12, y: r.minY + 10), 10.5, cText, bold: true)
+        fill(cg, r, radius: 10, color: pal.card)
+        stroke(cg, r.insetBy(dx: 0.5, dy: 0.5), radius: 10, color: pal.cardBd)
+        text(cg, title, CGPoint(x: r.minX + 12, y: r.minY + 10), 10.5, pal.text, bold: true)
     }
 
     private func pill(_ cg: CGContext, _ x: CGFloat, _ y: CGFloat, _ name: String) {
+        let p = pal
         let on = toggles[name] == true
-        fill(cg, CGRect(x: x, y: y, width: 190, height: 26), radius: 7, color: cPill)
+        fill(cg, CGRect(x: x, y: y, width: 190, height: 26), radius: 7, color: p.pill)
         stroke(cg, CGRect(x: x + 0.5, y: y + 0.5, width: 189, height: 25), radius: 7,
-               color: on ? cPillBd : UIColor(red: 0.235, green: 0.220, blue: 0.314, alpha: 1))
+               color: on ? accent : p.pillBdOff)
         checkbox(cg, CGPoint(x: x + 8, y: y + 6), on)
-        text(cg, name, CGPoint(x: x + 28, y: y + 13), 9, cText, centerY: true)
+        text(cg, name, CGPoint(x: x + 28, y: y + 13), 9, p.text, centerY: true)
     }
 
     private func checkbox(_ cg: CGContext, _ p: CGPoint, _ on: Bool) {
         let r = CGRect(x: p.x, y: p.y, width: 14, height: 14)
         if on {
-            fill(cg, r, radius: 3, color: UIColor(red: 0.275, green: 0.204, blue: 0.588, alpha: 1))
-            stroke(cg, r.insetBy(dx: 0.5, dy: 0.5), radius: 3, color: cAcc)
+            fill(cg, r, radius: 3, color: pal.checkFill)
+            stroke(cg, r.insetBy(dx: 0.5, dy: 0.5), radius: 3, color: accent)
             let check = UIBezierPath()
             check.move(to: CGPoint(x: p.x + 3, y: p.y + 7))
             check.addLine(to: CGPoint(x: p.x + 6, y: p.y + 10.5))
@@ -1080,19 +1237,20 @@ final class UUControlPanel {
             check.lineWidth = 1.6
             check.stroke()
         } else {
-            stroke(cg, r.insetBy(dx: 0.5, dy: 0.5), radius: 3,
-                   color: UIColor(red: 0.353, green: 0.353, blue: 0.431, alpha: 1))
+            stroke(cg, r.insetBy(dx: 0.5, dy: 0.5), radius: 3, color: pal.checkBd)
         }
     }
 
     private func slider(_ cg: CGContext, x: CGFloat, y: CGFloat, w: CGFloat, ratio: CGFloat) {
-        fill(cg, CGRect(x: x, y: y, width: w, height: 5), radius: 2.5,
-             color: UIColor(red: 0.173, green: 0.157, blue: 0.259, alpha: 1))
-        fill(cg, CGRect(x: x, y: y, width: max(5, w * ratio), height: 5), radius: 2.5, color: cAcc)
+        fill(cg, CGRect(x: x, y: y, width: w, height: 5), radius: 2.5, color: pal.track)
+        fill(cg, CGRect(x: x, y: y, width: max(5, w * ratio), height: 5), radius: 2.5, color: accent)
         let cx = x + w * ratio
         let knob = CGRect(x: cx - 6.5, y: y - 4, width: 13, height: 13)
-        UIColor(red: 0.941, green: 0.941, blue: 1, alpha: 1).setFill()
+        pal.knob.setFill()
         UIBezierPath(ovalIn: knob).fill()
+        if followsApp {
+            stroke(cg, knob, radius: 6.5, color: pal.border, width: 0.8)
+        }
     }
 
     private func infoIcon(_ cg: CGContext, _ p: CGPoint, _ color: UIColor) {
