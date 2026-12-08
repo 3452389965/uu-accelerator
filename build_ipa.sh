@@ -1,53 +1,67 @@
 #!/usr/bin/env bash
-# UU加速器 · 一键构建 IPA
-# 运行环境：macOS + Xcode（命令行工具）
+# UU加速器 · 本地一键构建 IPA（与 .github/workflows/build-ipa.yml 同一条流水线）
+#
+# 旧版只做 archive + exportArchive：既不编译 KXP 后端，也不把
+# libKXP.dylib / HUDSpringBoard.dylib 塞进 Frameworks，本地出来的包
+# 运行时只会打印 "KXP dylib unavailable"，自治 HUD 完全不存在。
+#
 # 用法：
-#   TEAM_ID=你的TeamID REPO_OWNER=xxx REPO_NAME=yyy ./build_ipa.sh
+#   ./build_ipa.sh              # 产出 build/UU加速器.ipa（ad-hoc 签名）
+#   SIGN_IDENTITY="iPhone Distribution: xxx (TEAMID)" ./build_ipa.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 
 PROJECT="UU加速器.xcodeproj"
 SCHEME="UU加速器"
+APP_NAME="UU加速器"
 CONFIG="${CONFIGURATION:-Release}"
 OUT="${OUT_DIR:-build}"
-TEAM_ID="${TEAM_ID:-}"
-PROFILE_NAME="${PROFILE_NAME:-}"
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"     # 默认 ad-hoc，装机后再用 zsign 重签
 
 rm -rf "$OUT"
-mkdir -p "$OUT/archive" "$OUT/export"
+mkdir -p "$OUT"
 
-# 若未设置 TEAM_ID / PROFILE_NAME，ExportOptions.plist 中的占位符需手工替换。
-if [ -n "$TEAM_ID" ]; then
-  /usr/libexec/PlistBuddy -c "Set :teamID $TEAM_ID" ExportOptions.plist
-fi
-if [ -n "$PROFILE_NAME" ]; then
-  /usr/libexec/PlistBuddy -c "Set :provisioningProfiles:com.netease.cnuu $PROFILE_NAME" ExportOptions.plist
-fi
+echo "== 1/4 build KXP backend (libKXP + HUDSpringBoard, arm64+arm64e) =="
+bash Kernel/scripts/build_kxp.sh
 
-# AX 路线：全 arm64e + Manual 签名 + get-task-allow entitlement。
-# 必须把 TEAM_ID 传给构建设置，否则 DEVELOPMENT_TEAM 为空，签名无效。
-DEV_TEAM_ARGS=()
-if [ -n "$TEAM_ID" ]; then
-  DEV_TEAM_ARGS=(DEVELOPMENT_TEAM="$TEAM_ID")
-fi
-
+echo "== 2/4 archive unsigned app =="
 xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration "$CONFIG" \
   -destination 'generic/platform=iOS' \
-  -archivePath "$OUT/archive/UU加速器.xcarchive" \
-  "${DEV_TEAM_ARGS[@]}" \
-  clean archive
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+  -archivePath "$OUT/UU.xcarchive" clean archive
 
-xcodebuild -exportArchive \
-  -archivePath "$OUT/archive/UU加速器.xcarchive" \
-  -exportPath "$OUT/export" \
-  -exportOptionsPlist ExportOptions.plist
+APP="$OUT/UU.xcarchive/Products/Applications/$APP_NAME.app"
+[ -d "$APP" ] || { echo "APP_NOT_FOUND: $APP" >&2; exit 1; }
 
-IPA=""
-for f in "$OUT"/export/*.ipa; do
-  [ -e "$f" ] && IPA="$f"
+echo "== 3/4 embed dylibs + arch gate =="
+mkdir -p "$APP/Frameworks"
+for LIB in libKXP HUDSpringBoard; do
+  SRC="Kernel/build/kxp/$LIB.dylib"
+  [ -f "$SRC" ] || { echo "MISSING: $SRC (KXP build did not produce it)" >&2; exit 1; }
+  cp "$SRC" "$APP/Frameworks/"
 done
-if [ -z "$IPA" ]; then
-  echo "IPA_EXPORT_FAILED" >&2
-  exit 1
-fi
-echo "IPA=$IPA"
+
+APP_ARCHS="$(lipo -archs "$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")")"
+echo "app archs: $APP_ARCHS"
+for LIB in libKXP HUDSpringBoard; do
+  LIB_ARCHS="$(lipo -archs "$APP/Frameworks/$LIB.dylib")"
+  echo "$LIB archs: $LIB_ARCHS"
+  for ARCH in $APP_ARCHS; do
+    case " $LIB_ARCHS " in
+      *" $ARCH "*) : ;;
+      *) echo "ERROR: $LIB.dylib lacks $ARCH slice (app=$APP_ARCHS lib=$LIB_ARCHS)" >&2; exit 1 ;;
+    esac
+  done
+done
+
+echo "== 4/4 sign + pack =="
+find "$APP/Frameworks" -type f -name '*.dylib' -exec codesign -f -s "$SIGN_IDENTITY" {} \;
+codesign -f -s "$SIGN_IDENTITY" "$APP"
+codesign -vvv --deep --strict "$APP" || true
+
+rm -rf "$OUT/Payload"
+mkdir -p "$OUT/Payload"
+cp -R "$APP" "$OUT/Payload/"
+python3 Kernel/tools/pack_ipa.py "$OUT" "$OUT/$APP_NAME.ipa" Payload
+
+echo "IPA=$OUT/$APP_NAME.ipa"
