@@ -49,6 +49,7 @@ final class OverlayController {
 
     // 只在 rcQueue 上访问
     private var _heartbeatTick = 0
+    private var _pollTick = 0
     private var _lastDrawBits: UInt32 = .max
     private var _drawPushedBits: UInt32 = .max
     private var _lastToggleAt: TimeInterval = 0
@@ -235,6 +236,10 @@ final class OverlayController {
 
         startTimers()
 
+        // 心跳定时器会被 30ms 的 poll 挤在同一串行队列上饿死（实测 tick 不来），
+        // 所以安装完成先同步推一次绘制配置，后续由 pollTick 计数兜底。
+        syncDraw(force: true)
+
         overlayLock.lock()
         _state = .running
         overlayLock.unlock()
@@ -284,18 +289,8 @@ final class OverlayController {
         _heartbeatTick += 1
         sendLease(id: 0)
 
-        // SpringBoard 重启后内存态会丢：位图变化立即补推，另外每 5 拍兜底重发一次。
-        let bits = UUControlPanel.shared.drawBits()
-        if bits != _lastDrawBits || _heartbeatTick % 5 == 0 {
-            _lastDrawBits = bits
-            UUControlPanel.shared.sendDrawConfig()
-        }
-
-        // RemoteCall 路径的绘制层：位图变化才推一次，避免占满远程调用额度。
-        if bits != _drawPushedBits {
-            _drawPushedBits = bits
-            pushDrawTexture()
-        }
+        // SpringBoard 重启后内存态会丢：每 5 拍兜底重发一次（pollTick 另有一路）。
+        syncDraw(force: _heartbeatTick % 5 == 0)
 
         // 看门狗不再走 SpringBoard 主 runloop（那条路要 NSInvocation + 主线程派发，
         // 在锁屏/转场时会拖死整条通道）。存活信号改由 lease 端口下发，
@@ -307,6 +302,12 @@ final class OverlayController {
         let overlay = _overlay
         overlayLock.unlock()
         overlay?.poll()
+
+        // 绘制配置/贴图同步：poll 每 30ms 一次，每 30 次（≈0.9s）查一次位图变化。
+        _pollTick += 1
+        if _pollTick % 30 == 0 {
+            syncDraw(force: false)
+        }
     }
 
     /// 由 App 启动链注册一次：AXOverlay 的菜单 action 回传到这里。
@@ -478,6 +479,18 @@ final class OverlayController {
 
     /// 绘制层贴图推送（必须跑在 rcQueue）：位图由 AXHUDCanvasImageRenderer 生成，
     /// 走 AXOverlay 的 updateDrawTexture:，和面板贴图同一条 RemoteCall 通路。
+    private func syncDraw(force: Bool) {
+        let bits = UUControlPanel.shared.drawBits()
+        if force || bits != _lastDrawBits {
+            _lastDrawBits = bits
+            UUControlPanel.shared.sendDrawConfig()
+        }
+        if force || bits != _drawPushedBits {
+            _drawPushedBits = bits
+            pushDrawTexture()
+        }
+    }
+
     private func pushDrawTexture() {
         overlayLock.lock()
         let overlay = _overlay
