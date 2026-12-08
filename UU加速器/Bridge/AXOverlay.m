@@ -128,6 +128,7 @@ static const uint64_t  kAXIconScratch = 0x3500;
     CGRect   _screenBounds;
     CGPoint  _center;
     CGPoint  _lastScreen;
+    CGFloat  _hudRotation;    // 场景→屏幕的反向自转角（横屏 = ±π/2）
     CGFloat  _dragDistance;
     BOOL     _dragging;
     BOOL     _captured;
@@ -559,6 +560,79 @@ static const uint64_t  kAXIconScratch = 0x3500;
     [self callMain:obj selector:name values:vals sizes:sizes count:1 ret:NULL retSize:0];
 }
 
+/// 结构体 setter：setTransform:（CGAffineTransform 48 字节）。
+/// 横屏下 SpringBoard 的窗口整体被 UIKit 旋转，内容必须反向自转才能正立。
+- (void)setAffine:(CGAffineTransform)t on:(uint64_t)obj selector:(const char *)name {
+    if (!_rc || !obj) return;
+    const void *vals[1] = { &t };
+    size_t sizes[1] = { sizeof(t) };
+    if (![self callMain:obj selector:name values:vals sizes:sizes count:1
+                    ret:NULL retSize:0]) {
+        AXBridgeLog(@"[UU-WIN]", @"setAffine %s failed obj=0x%llx", name, obj);
+    }
+}
+
+/// 把一个点从视图坐标转到指定 UICoordinateSpace，拿回转换结果。
+- (BOOL)convertPoint:(CGPoint)p on:(uint64_t)view toSpace:(uint64_t)space out:(CGPoint *)out {
+    if (!_rc || !view || !space) return NO;
+    const void *vals[1] = { &p };
+    size_t sizes[1] = { sizeof(p) };
+    CGPoint r = CGPointZero;
+    if (![self callMain:view selector:"convertPoint:toCoordinateSpace:"
+                 values:vals sizes:sizes count:1 ret:&r retSize:sizeof(r)]) return NO;
+    if (out) *out = r;
+    return YES;
+}
+
+/// 反向自转角：SpringBoard 的场景坐标恒为竖屏，横屏游戏时整个窗口被系统转了 90°，
+/// 画在窗口坐标里的球图标/面板会跟着转（19:36 真机截图：菜单文字竖排）。
+///
+/// 首选实测：把窗口的 +x 轴投影到 UIScreen.coordinateSpace（随界面旋转的“世界”
+/// 坐标系），atan2 直接得到场景相对屏幕的转角，反向即所需自转角。这条路不依赖
+/// interfaceOrientation 的枚举约定（landscapeLeft/Right 的语义极易搞反）。
+/// 实测失败再退回枚举查表：3=landscapeLeft 需 -90°，4=landscapeRight 需 +90°。
+- (CGFloat)hudCounterRotation {
+    if (_win && _screen) {
+        uint64_t world = [self msg:_screen sel:"coordinateSpace" a0:0 a1:0 a2:0 a3:0];
+        CGPoint p0 = CGPointZero, p1 = CGPointZero;
+        BOOL ok0 = [self convertPoint:CGPointMake(0, 0) on:_win toSpace:world out:&p0];
+        BOOL ok1 = [self convertPoint:CGPointMake(64, 0) on:_win toSpace:world out:&p1];
+        CGFloat dx = p1.x - p0.x;
+        CGFloat dy = p1.y - p0.y;
+        if (ok0 && ok1 && (fabs(dx) + fabs(dy)) > 1.0) {
+            CGFloat a = -atan2(dy, dx);
+            while (a > M_PI)  a -= 2 * M_PI;
+            while (a < -M_PI) a += 2 * M_PI;
+            static CGFloat sLastProbe = 999.0;
+            if (fabs(a - sLastProbe) > 0.01) {
+                sLastProbe = a;
+                AXBridgeLog(@"[UU-WIN]", @"rotation probe dx=%.1f dy=%.1f counter=%.3f",
+                            dx, dy, a);
+            }
+            return a;
+        }
+        AXBridgeLog(@"[UU-WIN]", @"rotation probe failed ok0=%d ok1=%d p0=(%.1f,%.1f) p1=(%.1f,%.1f)",
+                    ok0, ok1, p0.x, p0.y, p1.x, p1.y);
+    }
+    int64_t o = 1;
+    if (_win) {
+        uint64_t scene = [self msg:_win sel:"windowScene" a0:0 a1:0 a2:0 a3:0];
+        if (scene) {
+            o = (int64_t)[self msg:scene sel:"interfaceOrientation" a0:0 a1:0 a2:0 a3:0];
+        }
+    }
+    CGFloat a = 0.0;
+    if (o == 3)      a = -M_PI_2;
+    else if (o == 4) a = M_PI_2;
+    else if (o == 2) a = M_PI;
+    static int64_t sLastLogged = -1;
+    if (o != sLastLogged) {
+        sLastLogged = o;
+        AXBridgeLog(@"[UU-WIN]", @"orientation=%lld counterRotation=%.3f (fallback)", o, a);
+    }
+    return a;
+}
+
 - (void)setDouble:(double)v on:(uint64_t)obj selector:(const char *)name {
     if (!_rc || !obj) return;
     const void *vals[1] = { &v };
@@ -971,6 +1045,14 @@ static const uint64_t  kAXIconScratch = 0x3500;
     }
     [self main1:_win sel:"addSubview:" a0:_ball];
     [self installBallIconOn:_ball];
+    // 球与面板一起反向自转：场景是竖屏坐标，横屏时整窗被系统转了 90°。
+    // 图标资源按“自然方向”（缺口朝上）提供，自转后在任何界面朝向下都正立。
+    _hudRotation = [self hudCounterRotation];
+    [self setAffine:CGAffineTransformMakeRotation(_hudRotation)
+                 on:_ball selector:"setTransform:"];
+    [self setAffine:CGAffineTransformMakeRotation(_hudRotation)
+                 on:_host selector:"setTransform:"];
+    AXBridgeLog(@"[UU-WIN]", @"hud counter-rotation=%.3f applied to ball+host", _hudRotation);
     if (![self installChannelOK:"ball"]) return NO;
 
     // ---- L8 常驻 secure 层（AX 0x10057EF84 同一动作）----
@@ -1107,9 +1189,10 @@ static const uint64_t  kAXIconScratch = 0x3500;
         [self setBool:NO on:_canvas selector:"setHidden:"];
         [self setDouble:1.0 on:_canvas selector:"setAlpha:"];
 
-        // 面板避开球：canvas 展开时其内部坐标 = 屏幕坐标，host frame 直接用屏幕坐标。
-        // 球在窗口 bounds 坐标恒为 (0,0,60,60)，换成屏幕坐标 = win.frame.origin - win.bounds.origin。
-        // 实时读取 win/screen，避免横竖屏旋转后 _center 缓存失准。
+        // 面板避开球。展开后窗口 bounds 原点被挪到“球左上角 = 窗口 (0,0)”，
+        // 于是 canvas 坐标里的可见区 = (bx,by,Wc,Hc)：bx/by 是球左上角，
+        // Wc/Hc 是 SpringBoard 场景的竖屏尺寸（屏幕短边/长边）。
+        // 贴图按 290x230 正向绘制，host 自转 90° 后包围盒宽高互换，布局要按包围盒算。
         {
             CGFloat panelW = 290.0;   // 与 uu_panel_texture_ax 的 290x230 一致
             CGFloat panelH = 230.0;
@@ -1118,38 +1201,50 @@ static const uint64_t  kAXIconScratch = 0x3500;
             CGRect winF = [self getRect:_win    selector:"frame"];
             CGRect winB = [self getRect:_win    selector:"bounds"];
             CGRect scrB = [self getRect:_screen selector:"bounds"];
-            CGFloat bx = winF.origin.x - winB.origin.x;   // 球屏幕左上角
+            CGFloat bx = winF.origin.x - winB.origin.x;   // 球左上角（canvas 坐标）
             CGFloat by = winF.origin.y - winB.origin.y;
-            CGFloat W  = scrB.size.width  > 0 ? scrB.size.width  : _screenBounds.size.width;
-            CGFloat H  = scrB.size.height > 0 ? scrB.size.height : _screenBounds.size.height;
-            CGFloat maxX = MAX(margin, W - panelW - margin);
-            CGFloat maxY = MAX(margin, H - panelH - margin);
+            CGFloat sw = scrB.size.width  > 0 ? scrB.size.width  : _screenBounds.size.width;
+            CGFloat sh = scrB.size.height > 0 ? scrB.size.height : _screenBounds.size.height;
+            CGFloat Wc = MIN(sw, sh);   // 场景坐标恒为竖屏
+            CGFloat Hc = MAX(sw, sh);
+            BOOL quarter = fabs(sin(_hudRotation)) > 0.5;
+            CGFloat bw = quarter ? panelH : panelW;   // canvas 坐标下的包围盒
+            CGFloat bh = quarter ? panelW : panelH;
+            // canvas 坐标系里可见区恒为 (0,0,Wc,Hc)：canvas.frame == win.bounds，
+            // 所以 canvas 原点就是窗口可见原点；球在其中的位置是 (bx,by)。
+            CGFloat minX = margin, maxX = Wc - bw - margin;
+            CGFloat minY = margin, maxY = Hc - bh - margin;
+            if (maxX < minX) maxX = minX;
+            if (maxY < minY) maxY = minY;
 
-            CGFloat hx = margin, hy = margin;
-            if (bx + ballSide + margin + panelW <= W - margin) {
-                // 球右侧放得下
+            CGFloat hx, hy;
+            if (bx + ballSide + margin + bw <= Wc - margin) {
+                // 球 canvas +x 侧（屏幕上 = 球上方）放得下
                 hx = bx + ballSide + margin;
-                hy = MIN(MAX(margin, by - (panelH - ballSide) / 2.0), maxY);
-            } else if (bx - margin - panelW >= margin) {
-                // 球左侧放得下
-                hx = bx - margin - panelW;
-                hy = MIN(MAX(margin, by - (panelH - ballSide) / 2.0), maxY);
-            } else if (by + ballSide + margin + panelH <= H - margin) {
-                // 球下方放得下
-                hx = MIN(MAX(margin, bx - (panelW - ballSide) / 2.0), maxX);
+                hy = MIN(MAX(minY, by - (bh - ballSide) / 2.0), maxY);
+            } else if (bx - margin - bw >= margin) {
+                hx = bx - margin - bw;
+                hy = MIN(MAX(minY, by - (bh - ballSide) / 2.0), maxY);
+            } else if (by + ballSide + margin + bh <= Hc - margin) {
+                hx = MIN(MAX(minX, bx - (bw - ballSide) / 2.0), maxX);
                 hy = by + ballSide + margin;
-            } else if (by - margin - panelH >= margin) {
-                // 球上方放得下
-                hx = MIN(MAX(margin, bx - (panelW - ballSide) / 2.0), maxX);
-                hy = by - margin - panelH;
+            } else if (by - margin - bh >= margin) {
+                hx = MIN(MAX(minX, bx - (bw - ballSide) / 2.0), maxX);
+                hy = by - margin - bh;
             } else {
-                hx = MIN(MAX(margin, bx - panelW / 2.0), maxX);
-                hy = MIN(MAX(margin, by - panelH / 2.0), maxY);
+                hx = MIN(MAX(minX, bx - bw / 2.0), maxX);
+                hy = MIN(MAX(minY, by - bh / 2.0), maxY);
             }
-            [self setRect:CGRectMake(hx, hy, panelW, panelH)
-                       on:_host selector:"setFrame:"];
-            AXBridgeLog(@"[UU-WIN]", @"panel host=(%.0f,%.0f,%.0f) ball=(%.0f,%.0f) screen=%.0fx%.0f",
-                        hx, hy, panelW, bx, by, W, H);
+            [self beginCATransaction];
+            [self setRect:CGRectMake(0, 0, panelW, panelH)
+                       on:_host selector:"setBounds:"];
+            [self setPoint:CGPointMake(hx + bw / 2.0, hy + bh / 2.0)
+                        on:_host selector:"setCenter:"];
+            [self setAffine:CGAffineTransformMakeRotation(_hudRotation)
+                        on:_host selector:"setTransform:"];
+            [self commitCATransaction];
+            AXBridgeLog(@"[UU-WIN]", @"panel host=(%.0f,%.0f,%.0f,%.0f) ball=(%.0f,%.0f) screen=%.0fx%.0f rot=%.2f",
+                        hx, hy, bw, bh, bx, by, sw, sh, _hudRotation);
         }
     } else {
         [self setBool:YES on:_canvas selector:"setHidden:"];
