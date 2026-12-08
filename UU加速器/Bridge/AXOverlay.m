@@ -679,9 +679,16 @@ static const uint64_t  kAXIconScratch = 0x3500;
         AXBridgeLog(@"[UU-WIN]", @"panel menu mmap failed");
         return;
     }
+    // 关键：mmap 返回的是「未落物理页」的私有匿名页。vmmapremotepage 只能把
+    // 已经存在的页映射到本进程，空页会让 get_shmemForPage 返回 NULL，
+    // remote_write 直接失败（真机 19:18 实测：panel menu texture write failed，
+    // 面板只剩暗底、贴图全空）。先用远端 memset 把页落下，再写贴图。
+    // 与 RemoteCall 初始化里 memset(_trojanMem) 的做法一致。
+    RemoteArbCallWithTimeout(100, _rc, memset, menuMem, 0, PAGE_SIZE);
     if (![_rc remote_write:menuMem from:uu_panel_texture_ax_png
                       size:uu_panel_texture_ax_png_len]) {
-        AXBridgeLog(@"[UU-WIN]", @"panel menu texture write failed");
+        AXBridgeLog(@"[UU-WIN]", @"panel menu texture write failed mem=0x%llx len=%lu",
+                    menuMem, (unsigned long)uu_panel_texture_ax_png_len);
         return;
     }
     uint64_t data = [self msg:[self clsFor:"NSData"]
