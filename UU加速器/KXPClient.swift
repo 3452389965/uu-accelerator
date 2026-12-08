@@ -74,6 +74,14 @@ final class KXPClient {
                 opened = h
                 UULOG(.info, "[UU-APP]", "KXP dylib loaded: %@", path)
                 break
+            } else {
+                // dlopen 失败必须落 dlerror：真机上 `available=false` 只有这一处
+                // 能区分「文件不在」/「签名被拒」/「依赖缺失」，否则整条自治链
+                // 只能看到一句 "KXP dylib unavailable"，无法定位。
+                let err = dlerror().map { String(cString: $0) } ?? "unknown"
+                let exists = FileManager.default.fileExists(atPath: path)
+                UULOG(.error, "[UU-APP]", "KXP dlopen fail path=%@ exists=%d err=%@",
+                      path, exists ? 1 : 0, err)
             }
         }
         self.handle = opened
