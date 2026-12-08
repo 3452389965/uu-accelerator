@@ -27,13 +27,19 @@ if ! command -v xcrun >/dev/null 2>&1; then
 fi
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-# 必须与宿主 App 的架构一致：Xcode 主程序是 arm64（非 arm64e）。
-# 若 dylib 用 arm64e 编译，dlsym 出来的函数指针带 PAC 签名，
-# arm64 主程序 unsafeBitCast 调用时会跳到非法内核地址并 SIGSEGV
-# （见 UU加速器-2026-12-04-010615.ips: EXC_BAD_ACCESS at 0xffffffe391b4d310）。
-# KXP 的内核 PAC 处理全部走 xpaci/signptr 手工汇编，不依赖编译器函数指针认证，
-# 因此用 arm64 编译不影响 LPE 链。
-ARCHS="${KXP_ARCHS:-arm64}"
+# 必须与宿主进程的架构一致，否则 dlopen 直接拒绝：
+#   "mach-o file, but is an incompatible architecture (have 'arm64', need 'arm64e')"
+# Xcode 16/26 在 A12+ 真机上产出的是 arm64e 主程序（cputype 0x100000c,
+# subtype 0x80000002，实测 iPhone16,1 / iOS 18.1），只编 arm64 的 dylib
+# 连加载都过不去，更走不到 bootstrap。
+# 同时保留 arm64 切片：老设备/模拟器宿主仍是 arm64，且 arm64 宿主 + arm64e
+# dylib 会因 PAC 签名函数指针 SIGSEGV（UU加速器-2026-12-04-010615.ips）。
+# 打成 fat（arm64 + arm64e）让 dyld 按宿主自动选片，两边都安全。
+ARCHS="${KXP_ARCHS:-arm64 arm64e}"
+ARCH_FLAGS=()
+for __arch in $ARCHS; do
+  ARCH_FLAGS+=(-arch "$__arch")
+done
 MIN_IOS=15.0
 
 OBJC_SOURCES=(
@@ -69,7 +75,7 @@ INCLUDES=(
 
 COMMON_FLAGS=(
   -isysroot "$SDK"
-  -arch "$ARCHS"
+  "${ARCH_FLAGS[@]}"
   -miphoneos-version-min=$MIN_IOS
   -fobjc-arc
   -O2
