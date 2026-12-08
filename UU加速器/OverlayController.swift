@@ -50,6 +50,7 @@ final class OverlayController {
     // 只在 rcQueue 上访问
     private var _heartbeatTick = 0
     private var _lastDrawBits: UInt32 = .max
+    private var _drawPushedBits: UInt32 = .max
     private var _lastToggleAt: TimeInterval = 0
     private var _panelDemoScheduled = false
 
@@ -290,6 +291,12 @@ final class OverlayController {
             UUControlPanel.shared.sendDrawConfig()
         }
 
+        // RemoteCall 路径的绘制层：位图变化才推一次，避免占满远程调用额度。
+        if bits != _drawPushedBits {
+            _drawPushedBits = bits
+            pushDrawTexture()
+        }
+
         // 看门狗不再走 SpringBoard 主 runloop（那条路要 NSInvocation + 主线程派发，
         // 在锁屏/转场时会拖死整条通道）。存活信号改由 lease 端口下发，
         // 窗口自愈由下一次 install 的 cleanupStaleWindows 兜底。
@@ -469,6 +476,44 @@ final class OverlayController {
         UULOG(.info, "[UU-PANEL]", "texture push bytes=%d ok=%d", png.count, ok ? 1 : 0)
     }
 
+    /// 绘制层贴图推送（必须跑在 rcQueue）：位图由 AXHUDCanvasImageRenderer 生成，
+    /// 走 AXOverlay 的 updateDrawTexture:，和面板贴图同一条 RemoteCall 通路。
+    private func pushDrawTexture() {
+        overlayLock.lock()
+        let overlay = _overlay
+        overlayLock.unlock()
+        guard let overlay else { return }
+
+        let panel = UUControlPanel.shared
+        let bits = panel.drawBits() & ~(UInt32(1) << 31)
+        let size = UIScreen.main.bounds.size
+        guard bits != 0, size.width > 1 else {
+            overlay.setDrawVisible(false)
+            return
+        }
+
+        let renderer = AXHUDCanvasImageRenderer(size: size)
+        AXHUDDrawScene.paint(into: renderer,
+                             bits: bits,
+                             accent: panel.accentForDraw,
+                             size: size,
+                             mapSize: panel.values["地图大小"] ?? 124,
+                             mapX: panel.values["地图位置"] ?? 42,
+                             mapY: panel.values["地图位置"] ?? 42,
+                             skillSize: panel.values["技能大小"] ?? 22,
+                             skillX: panel.values["技能位置 X"] ?? 246,
+                             skillY: panel.values["技能位置 Y"] ?? 36,
+                             kill: panel.killPoint)
+        guard let png = renderer.png() else {
+            overlay.setDrawVisible(false)
+            return
+        }
+        let ok = overlay.updateDrawTexture(png, size: size)
+        overlay.setDrawVisible(true)
+        UULOG(.info, "[UU-DRAW]", "texture push bits=0x%08x bytes=%d ok=%d",
+              bits, png.count, ok ? 1 : 0)
+    }
+
     /// 必须跑在 rcQueue。手势轮询与 HID 两条来源可能同时命中，250ms 去重。
     private func togglePanelInline() {
         let now = Date().timeIntervalSince1970
@@ -617,6 +662,7 @@ final class OverlayController {
         _leaseSource = nil
         _leasePort = kUUNullPort
         _overlay = nil
+        _drawPushedBits = .max
         let before = _hostPIDBeforeTeardown
         _state = .idle
         overlayLock.unlock()
@@ -648,6 +694,7 @@ final class OverlayController {
         _overlay = nil
         _leaseSource = nil
         _leasePort = kUUNullPort
+        _drawPushedBits = .max
         _panelExpanded = false
         _state = .idle
         overlayLock.unlock()
@@ -893,6 +940,9 @@ final class UUControlPanel {
     private var accent: UIColor {
         (themeIndex >= 0 && themeIndex < themeColors.count) ? themeColors[themeIndex] : pal.acc
     }
+
+    /// 绘制层取色口（accent 是 private，OverlayController 需要读它做位图渲染）。
+    var accentForDraw: UIColor { accent }
 
     // MARK: 命中测试
 
@@ -1420,6 +1470,267 @@ final class UUControlPanel {
                 let py = y + sin(a) * 4.2
                 UIBezierPath(ovalIn: CGRect(x: px - 1, y: py - 1, width: 2, height: 2)).fill()
             }
+        }
+    }
+}
+
+// MARK: - AXHUDCanvasRenderer 的位图后端
+//
+// RemoteCall 通道每次建窗/交互只有 ~200 次调用额度（AXOverlay.m 里有实测注释），
+// 逐条 addRect/addLine 走远程会把通道打哑；SpringBoard 内 dylib（HUDSpringBoard）
+// 又依赖 KXP 注入，本机 iOS 18.1 上会在 elevate 阶段掉线。
+// 因此这里把同一套 6 条原语实现成「画进位图」的后端：App 侧用 CoreGraphics 画，
+// 一帧只推一张 PNG（1 次 remote_write + 3 次远程调用），和面板贴图同一条通路。
+//
+// 方法签名与 AXHUDCoreAnimationRenderer 一一对应，调用方（场景构建）完全共用。
+
+final class AXHUDCanvasImageRenderer {
+    private let size: CGSize
+    private var ops: [(CGContext) -> Void] = []
+
+    init(size: CGSize) { self.size = size }
+
+    /// addLineFrom:to:color:thickness:
+    func addLine(from: CGPoint, to: CGPoint, color: UIColor, thickness: CGFloat) {
+        ops.append { ctx in
+            ctx.saveGState()
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(thickness)
+            ctx.setLineCap(.round)
+            ctx.move(to: from)
+            ctx.addLine(to: to)
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+    }
+
+    /// addRect:color:rounding:flags:thickness:   flags bit0 = 填充
+    func addRect(_ rect: CGRect, color: UIColor, rounding: CGFloat,
+                 flags: UInt, thickness: CGFloat) {
+        ops.append { ctx in
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: rounding).cgPath
+            ctx.saveGState()
+            if flags & 1 != 0 {
+                ctx.setFillColor(color.cgColor)
+                ctx.addPath(path)
+                ctx.fillPath()
+            } else {
+                ctx.setStrokeColor(color.cgColor)
+                ctx.setLineWidth(thickness)
+                ctx.addPath(path)
+                ctx.strokePath()
+            }
+            ctx.restoreGState()
+        }
+    }
+
+    /// addCircleAt:radius:color:filled:thickness:
+    func addCircle(at center: CGPoint, radius: CGFloat, color: UIColor,
+                   filled: Bool, thickness: CGFloat) {
+        ops.append { ctx in
+            let box = CGRect(x: center.x - radius, y: center.y - radius,
+                             width: radius * 2, height: radius * 2)
+            ctx.saveGState()
+            if filled {
+                ctx.setFillColor(color.cgColor)
+                ctx.fillEllipse(in: box)
+            } else {
+                ctx.setStrokeColor(color.cgColor)
+                ctx.setLineWidth(thickness)
+                ctx.strokeEllipse(in: box)
+            }
+            ctx.restoreGState()
+        }
+    }
+
+    /// addArcAt:radius:startAngle:endAngle:color:thickness:
+    func addArc(at center: CGPoint, radius: CGFloat, startAngle: CGFloat,
+                endAngle: CGFloat, color: UIColor, thickness: CGFloat) {
+        ops.append { ctx in
+            ctx.saveGState()
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(thickness)
+            ctx.setLineCap(.round)
+            ctx.addArc(center: center, radius: radius, startAngle: startAngle,
+                       endAngle: endAngle, clockwise: false)
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+    }
+
+    /// addText:position:fontSize:color:
+    func addText(_ text: String, position: CGPoint, fontSize: CGFloat, color: UIColor) {
+        ops.append { _ in
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
+                .foregroundColor: color,
+            ]
+            let s = text as NSString
+            let box = s.size(withAttributes: attrs)
+            s.draw(at: CGPoint(x: position.x - box.width / 2,
+                               y: position.y - box.height / 2),
+                   withAttributes: attrs)
+        }
+    }
+
+    /// 出 PNG；没有命令时返回 nil（上层据此收层）。
+    func png(scale: CGFloat = 2.0) -> Data? {
+        guard !ops.isEmpty else { return nil }
+        let fmt = UIGraphicsImageRendererFormat.default()
+        fmt.scale = scale
+        fmt.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: size, format: fmt)
+        let image = renderer.image { rc in
+            for op in ops { op(rc.cgContext) }
+        }
+        return image.pngData()
+    }
+}
+
+/// 场景构建：与 HUDSpringBoard.m 的 uu_render_draw_frame 逐条对齐，
+/// 只是把「6 条 CA 原语」换成「6 条位图原语」。
+enum AXHUDDrawScene {
+    static let designW: CGFloat = 557
+    static let designH: CGFloat = 360
+
+    static func paint(into r: AXHUDCanvasImageRenderer,
+                      bits: UInt32,
+                      accent: UIColor,
+                      size: CGSize,
+                      mapSize: CGFloat, mapX: CGFloat, mapY: CGFloat,
+                      skillSize: CGFloat, skillX: CGFloat, skillY: CGFloat,
+                      kill: CGPoint?) {
+        let w = size.width, h = size.height
+        let c = accent.withAlphaComponent(0.95)
+        let cd = accent.withAlphaComponent(0.45)
+        let warn = UIColor(red: 1.0, green: 0.36, blue: 0.30, alpha: 0.95)
+
+        func dx(_ v: CGFloat) -> CGFloat { v / designW * w }
+        func dy(_ v: CGFloat) -> CGFloat { v / designH * h }
+        func dp(_ p: CGPoint) -> CGPoint { CGPoint(x: dx(p.x), y: dy(p.y)) }
+
+        // 演示采样点（真实坐标由内存读取层替换）
+        let enemyUV: [CGPoint] = [CGPoint(x: 0.28, y: 0.42),
+                                  CGPoint(x: 0.62, y: 0.55),
+                                  CGPoint(x: 0.75, y: 0.30)]
+        let monsterUV: [CGPoint] = [CGPoint(x: 0.20, y: 0.70),
+                                    CGPoint(x: 0.80, y: 0.72)]
+
+        let ms = dx(mapSize > 0 ? mapSize : 124)
+        let mo = dp(CGPoint(x: mapX, y: mapY))
+        let mr = CGRect(x: mo.x, y: mo.y, width: ms, height: ms)
+
+        if bits & (1 << 0) != 0 {          // 小地图绘制
+            r.addRect(mr, color: c, rounding: 4, flags: 0, thickness: 1.5)
+            for i in 1..<3 {
+                let t = mr.minX + ms * CGFloat(i) / 3
+                let u = mr.minY + ms * CGFloat(i) / 3
+                r.addLine(from: CGPoint(x: t, y: mr.minY),
+                          to: CGPoint(x: t, y: mr.maxY), color: cd, thickness: 0.8)
+                r.addLine(from: CGPoint(x: mr.minX, y: u),
+                          to: CGPoint(x: mr.maxX, y: u), color: cd, thickness: 0.8)
+            }
+            r.addLine(from: CGPoint(x: mr.minX, y: mr.maxY),
+                      to: CGPoint(x: mr.maxX, y: mr.minY), color: cd, thickness: 1.0)
+        }
+
+        if bits & (1 << 4) != 0 {          // 小地图兵线
+            r.addLine(from: CGPoint(x: mr.minX, y: mr.maxY - ms * 0.1),
+                      to: CGPoint(x: mr.maxX - ms * 0.15, y: mr.minY),
+                      color: UIColor(red: 0.95, green: 0.78, blue: 0.30, alpha: 0.85),
+                      thickness: 2.0)
+        }
+
+        if bits & (1 << 3) != 0 {          // 小地图野怪
+            for uv in monsterUV {
+                let p = CGPoint(x: mr.minX + ms * uv.x, y: mr.minY + ms * uv.y)
+                r.addCircle(at: p, radius: ms * 0.035,
+                            color: UIColor(red: 0.65, green: 0.90, blue: 0.45, alpha: 0.9),
+                            filled: false, thickness: 1.2)
+            }
+        }
+
+        if bits & (1 << 12) != 0 {         // 小地图敌人视野
+            for uv in enemyUV {
+                let p = CGPoint(x: mr.minX + ms * uv.x, y: mr.minY + ms * uv.y)
+                r.addArc(at: p, radius: ms * 0.10, startAngle: 0,
+                         endAngle: .pi, color: warn, thickness: 1.2)
+            }
+        }
+
+        if bits & (1 << 2) != 0 {          // 小地图回城
+            let p = CGPoint(x: mr.midX, y: mr.midY)
+            r.addArc(at: p, radius: ms * 0.12, startAngle: -.pi / 2,
+                     endAngle: .pi / 2,
+                     color: UIColor(red: 0.45, green: 0.75, blue: 1.0, alpha: 0.95),
+                     thickness: 2.0)
+        }
+
+        for (i, uv) in enemyUV.enumerated() {
+            let p = CGPoint(x: mr.minX + ms * uv.x, y: mr.minY + ms * uv.y)
+            if bits & (1 << 0) != 0 {
+                r.addCircle(at: p, radius: ms * 0.030, color: warn,
+                            filled: true, thickness: 0)
+            }
+            if bits & (1 << 1) != 0 {      // 小地图血量
+                let bw = ms * 0.16, bh: CGFloat = 2.5
+                let bg = CGRect(x: p.x - bw / 2, y: p.y - ms * 0.075, width: bw, height: bh)
+                r.addRect(bg, color: UIColor(white: 0.15, alpha: 0.85),
+                          rounding: 1, flags: 1, thickness: 0)
+                let fg = CGRect(x: bg.minX, y: bg.minY,
+                                width: bw * (0.35 + 0.2 * CGFloat(i)), height: bh)
+                r.addRect(fg, color: UIColor(red: 0.35, green: 0.95, blue: 0.45, alpha: 0.95),
+                          rounding: 1, flags: 1, thickness: 0)
+            }
+        }
+
+        if bits & (1 << 5) != 0 {          // 召唤师技能
+            let rad = dx(skillSize) / 2
+            let base = dp(CGPoint(x: skillX, y: skillY))
+            for i in 0..<2 {
+                let p = CGPoint(x: base.x + CGFloat(i) * (rad * 2.4 + 8), y: base.y)
+                r.addCircle(at: p, radius: rad, color: c, filled: false, thickness: 1.5)
+                r.addText(i == 0 ? "F" : "S", position: p,
+                          fontSize: rad * 0.9, color: c)
+            }
+        }
+
+        // 大地图
+        let center = CGPoint(x: w / 2, y: h * 0.62)
+        for (i, uv) in enemyUV.enumerated() {
+            let p = CGPoint(x: w * uv.x, y: h * uv.y)
+            if bits & (1 << 6) != 0 {      // 射线
+                r.addLine(from: center, to: p, color: cd, thickness: 1.0)
+            }
+            if bits & (1 << 7) != 0 {      // 方框
+                r.addRect(CGRect(x: p.x - 23, y: p.y - 46, width: 46, height: 92),
+                          color: warn, rounding: 3, flags: 0, thickness: 1.6)
+            }
+            if bits & (1 << 8) != 0 {      // 头像
+                let ap = CGPoint(x: p.x, y: p.y - 58)
+                r.addCircle(at: ap, radius: 14, color: c, filled: false, thickness: 1.2)
+                r.addText("\(i + 1)", position: ap, fontSize: 11, color: c)
+            }
+        }
+
+        let self0 = CGPoint(x: w * 0.5, y: h * 0.80)
+        if bits & (1 << 10) != 0 {         // 自身视野暴露点(兵线)
+            r.addCircle(at: CGPoint(x: self0.x - 70, y: self0.y + 26), radius: 5,
+                        color: UIColor(red: 0.95, green: 0.78, blue: 0.30, alpha: 0.95),
+                        filled: true, thickness: 0)
+        }
+        if bits & (1 << 11) != 0 {         // 自身视野暴露点(敌人)
+            r.addCircle(at: CGPoint(x: self0.x + 74, y: self0.y + 26), radius: 5,
+                        color: warn, filled: true, thickness: 0)
+        }
+
+        if bits & (1 << 9) != 0 {          // 斩杀敌人
+            var kp = CGPoint(x: w * 0.62, y: h * 0.55)
+            if let k = kill, k.x > 0 || k.y > 0 { kp = dp(k) }
+            r.addRect(CGRect(x: kp.x - 26, y: kp.y - 52, width: 52, height: 104),
+                      color: warn, rounding: 2, flags: 0, thickness: 2.0)
+            r.addText("斩杀", position: CGPoint(x: kp.x, y: kp.y - 62),
+                      fontSize: 12, color: warn)
         }
     }
 }

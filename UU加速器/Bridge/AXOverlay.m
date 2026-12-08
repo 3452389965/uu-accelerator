@@ -115,6 +115,7 @@ static const uint64_t  kAXIconScratch = 0x3500;
     uint64_t _dimTap;
     uint64_t _panelTextureArray;
     uint64_t _panelIV;        // 面板贴图视图（App 推 PNG，运行时创建）
+    uint64_t _drawIV;         // 绘制层贴图视图（App 推整屏 PNG，运行时创建）
     uint64_t _hostTap;        // 面板整块 tap
     uint64_t _hostTapArray;
     uint64_t _action1Array;
@@ -780,6 +781,66 @@ static const uint64_t  kAXIconScratch = 0x3500;
     AXBridgeLog(@"[UU-WIN]", @"panel texture len=%lu iv=0x%llx",
                 (unsigned long)png.length, _panelIV);
     return YES;
+}
+
+/// 绘制层贴图：与面板同一套「远程写页 → NSData → UIImage → UIImageView」，
+/// 但用独立的 1MB 匿名页，避免和面板贴图互相覆盖；视图插到 _canvas 最底层。
+- (BOOL)updateDrawTexture:(NSData *)png size:(CGSize)size {
+    if (!_rc || !_canvas || png.length == 0) return NO;
+    static uint64_t sDrawMem = 0;
+    static uint64_t sDrawCap = 0;
+    if (!sDrawMem) {
+        sDrawCap = 1 << 20;
+        sDrawMem = RemoteArbCallWithTimeout(100, _rc, mmap, 0, sDrawCap,
+            VM_PROT_READ | VM_PROT_WRITE, MAP_PRIVATE | MAP_ANON, (uint64_t)-1, 0);
+        if (!sDrawMem || sDrawMem == UINT64_MAX) {
+            sDrawMem = 0;
+            AXBridgeLog(@"[UU-DRAW]", @"draw texture mmap failed");
+            return NO;
+        }
+        RemoteArbCallWithTimeout(100, _rc, memset, sDrawMem, 0, sDrawCap);
+        AXBridgeLog(@"[UU-DRAW]", @"draw texture mem=0x%llx cap=%llu", sDrawMem, sDrawCap);
+    }
+    if (png.length > sDrawCap) return NO;
+    if (![_rc remote_write:sDrawMem from:png.bytes size:png.length]) {
+        AXBridgeLog(@"[UU-DRAW]", @"draw texture write failed len=%lu", (unsigned long)png.length);
+        return NO;
+    }
+
+    uint64_t data = [self msg:[self clsFor:"NSData"] sel:"dataWithBytes:length:"
+                          a0:sDrawMem a1:png.length a2:0 a3:0];
+    uint64_t image = data ? [self msg:[self clsFor:"UIImage"] sel:"imageWithData:"
+                                   a0:data a1:0 a2:0 a3:0] : 0;
+    if (!image) {
+        AXBridgeLog(@"[UU-DRAW]", @"draw texture image failed len=%lu", (unsigned long)png.length);
+        return NO;
+    }
+    [self msg:image sel:"retain" a0:0 a1:0 a2:0 a3:0];
+
+    CGRect frame = CGRectMake(0, 0, size.width, size.height);
+    if (!_drawIV) {
+        _drawIV = [self allocInit:"UIImageView"];
+        if (!_drawIV) return NO;
+        [self msg:_drawIV sel:"retain" a0:0 a1:0 a2:0 a3:0];
+        [self setRect:frame on:_drawIV selector:"setFrame:"];
+        [self setBool:NO on:_drawIV selector:"setUserInteractionEnabled:"];
+        [self setBool:NO on:_drawIV selector:"setOpaque:"];
+        [self setInteger:UIViewContentModeScaleToFill on:_drawIV selector:"setContentMode:"];
+        // 压到最底层：球、面板都在它上面。
+        [self msg:_canvas sel:"insertSubview:atIndex:" a0:_drawIV a1:0 a2:0 a3:0];
+    } else {
+        [self setRect:frame on:_drawIV selector:"setFrame:"];
+    }
+    [self main1:_drawIV sel:"setImage:" a0:image];
+    AXBridgeLog(@"[UU-DRAW]", @"draw texture len=%lu iv=0x%llx %.0fx%.0f",
+                (unsigned long)png.length, _drawIV, size.width, size.height);
+    return YES;
+}
+
+- (void)setDrawVisible:(BOOL)visible {
+    if (!_drawIV) return;
+    [self setBool:!visible on:_drawIV selector:"setHidden:"];
+    AXBridgeLog(@"[UU-DRAW]", @"draw visible=%d iv=0x%llx", visible ? 1 : 0, _drawIV);
 }
 
 /// 取一次面板点击（host 本地坐标），取完清空数组。

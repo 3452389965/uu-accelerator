@@ -58,6 +58,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// AX 1.6.0 同款控制面板：App 渲染 557x360 @2x PNG，推到 SpringBoard 的 _host 上。
 - (BOOL)updatePanelTexture:(NSData *)png;
 
+/// 绘制层位图后端：App 侧用 AXHUDCanvasImageRenderer 画好整屏 PNG，
+/// 这里挂一张全屏 UIImageView（不拦触摸、压在球和面板下面）。
+/// size 传屏幕点尺寸（如 393x852），首次调用时建 view。
+- (BOOL)updateDrawTexture:(NSData *)png size:(CGSize)size;
+
+/// 绘制总开关：bits==0 时收起，不销毁 view。
+- (void)setDrawVisible:(BOOL)visible;
+
 /// 取一次面板点击（host 本地坐标，1x）。没有点击返回 NO。
 - (BOOL)takePanelTapPoint:(CGPoint *)out;
 
