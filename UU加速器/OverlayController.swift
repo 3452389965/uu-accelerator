@@ -166,6 +166,39 @@ final class OverlayController {
         overlay.panelActionHandler = { [weak self] action in
             UUChainDriver.shared.handlePanelAction(action)
         }
+        // 面板整块点击：SpringBoard 只回传 host 坐标，命中/重绘都在 App 侧。
+        // 这段原先只在 installPanelActionHandler() 里设置，而那个方法没有任何
+        // 调用点 → panelPointHandler 恒为 nil，面板上的点击全被丢掉
+        // （14:01 真机：host tap raw 有日志、Swift 侧一条都没有）。
+        overlay.panelPointHandler = { [weak self] point in
+            guard let self else { return }
+            let run = { [weak self] in
+                guard let self else { return }
+                self.overlayLock.lock()
+                let ov = self._overlay
+                self.overlayLock.unlock()
+                guard let ov else { return }
+                UULOG(.info, "[UU-PANEL]", "tap at %.1f,%.1f", point.x, point.y)
+                let hit = UUControlPanel.shared.handleTap(point)
+                switch hit {
+                case .none:
+                    break
+                case .exit:
+                    UULOG(.info, "[UU-PANEL]", "exit hud tapped")
+                    self.collapsePanelInline()
+                case .quitGame:
+                    UULOG(.info, "[UU-PANEL]", "quit game tapped")
+                    self.collapsePanelInline()
+                    UUChainDriver.shared.handlePanelAction(4)
+                case .quitSelf:
+                    UULOG(.info, "[UU-PANEL]", "quit self tapped")
+                    UUChainDriver.shared.handlePanelAction(3)
+                default:
+                    self.pushPanelTexture(ov)
+                }
+            }
+            if self.onRCQueue { run() } else { self.rcQueue.async(execute: run) }
+        }
 
         let level = 10000010.0 // AX 常量 0x100CD5338
         let installT0 = CFAbsoluteTimeGetCurrent()

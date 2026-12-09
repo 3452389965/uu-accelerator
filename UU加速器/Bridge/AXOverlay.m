@@ -964,7 +964,9 @@ uint64_t _winTapArray;
     [self clear:_hostTapArray];
     if (!g) return NO;
     CGRect r = [self getRect:g selector:"locationInView:" arg:_host];
-    AXBridgeLog(@"[UU-PANEL]", @"host tap raw=(%.1f,%.1f)", r.origin.x, r.origin.y);
+    CGRect w = [self getRect:g selector:"locationInView:" arg:_win];
+    AXBridgeLog(@"[UU-PANEL]", @"host tap raw=(%.1f,%.1f) win=(%.1f,%.1f)",
+                r.origin.x, r.origin.y, w.origin.x, w.origin.y);
     if (out) *out = r.origin;
     return YES;
 }
