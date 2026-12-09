@@ -66,6 +66,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSData *)readWithTaskPort:(uint32_t)port address:(uint64_t)address size:(uint64_t)size NS_SWIFT_NAME(read(taskPort:address:size:));
 - (void)destroyTaskPort:(uint32_t)port NS_SWIFT_NAME(destroyTaskPort(_:));
 
+/// 前台 App 监视：SBSCopyFrontmostApplicationDisplayIdentifier 在 iOS 18 失效，
+/// 用 FBSDisplayLayoutMonitor 的 transitionHandler 维护最近的前台 bundle id。
++ (void)uu_startLayoutMonitor;
++ (nullable NSString *)uu_frontBundleFromLayout;
+
 /// 日志转发：block 在 lara 内部线程回调，调用方负责派发到 UULOG。
 - (void)setLogHandler:(void (^ _Nullable)(const char *message))handler;
 - (void)setProgressHandler:(void (^ _Nullable)(double progress))handler;

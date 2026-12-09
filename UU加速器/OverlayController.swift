@@ -2058,8 +2058,11 @@ final class GameLink {
     private var taskPort: UInt32 = 0
     private var taskPortTried = false
     private var lastTry: TimeInterval = 0
+    private var lastModuleTry: TimeInterval = 0
     private var lastLog: TimeInterval = 0
     private var logged = false
+    private var metadataFileSize: UInt64 = 0
+    private var lastVfsLog: TimeInterval = 0
 
     private init() {}
 
@@ -2095,16 +2098,26 @@ final class GameLink {
         if task == 0 { task = bridge.task(forProcess: proc) }
         guard task != 0 else { return }
 
-        if unityBase == 0 {
-            unityBase = bridge.findModuleBase(inTask: task, matching: "UnityFramework")
+        // 伪造 task port 与 attach 解耦：模块扫描、metadata 读、实体读都优先走它
+        // （mach_vm_read_overwrite 不会像 copyRemotePage 那样每次 patch 内核 vmmapentry）。
+        if taskPort == 0 && !taskPortTried {
+            taskPortTried = true
+            taskPort = bridge.createTaskPort(forTask: task)
+            UULOG(.info, "[UU-GAME]", "task port=%u task=0x%llx", taskPort, task)
+        }
+
+        if unityBase == 0 && now - lastModuleTry >= 6.0 {
+            lastModuleTry = now
+            unityBase = findUnityBase(bridge)
         }
         attached = unityBase != 0
-        if attached && metadataVA == 0 { locateMetadata(bridge) }
+        if attached && metadataVA == 0 { locateMetadataBySize(bridge) }
         if attached {
             probeTaskPortIfRequested(bridge)
             probeIfNeeded()
         }
         dumpGameFilesIfRequested()
+        if attached { dumpUnityImageIfRequested(bridge) }
 
         if !logged || now - lastLog > 10 {
             logged = true
@@ -2114,31 +2127,66 @@ final class GameLink {
         }
     }
 
-    /// global-metadata.dat 在 Unity 里是 mmap 的只读文件页，首 4 字节固定
-    /// 0xFAB11BAF。按 region 首地址扫一遍，命中即记 VA + 区间大小。
-    private func locateMetadata(_ bridge: LaraBridge) {
+    /// 只扫 r-x 区（vmmapentry.protection 含 VM_PROT_EXECUTE），读每区首页判
+    /// MH_MAGIC_64 + LC_ID_DYLIB 是否含 UnityFramework。游戏进程有一万多个
+    /// vmmap 区，逐区 copyRemotePage 会把内核 vmmapentry 改烂（每页一次），
+    /// 所以必须按 protection 收窄到几十个可执行区。
+    private func findUnityBase(_ bridge: LaraBridge) -> UInt64 {
         let regions = bridge.regions(forTask: task)
         regionCount = regions.count
-        var page = [UInt8](repeating: 0, count: 0x1000)
+        var scanned = 0
         for r in regions {
             guard let start = r["start"]?.uint64Value,
-                  let end = r["end"]?.uint64Value,
-                  end > start, end - start >= 0x1000 else { continue }
-            let ok: Bool = page.withUnsafeMutableBytes { buf -> Bool in
-                guard let base = buf.baseAddress else { return false }
-                return bridge.copyRemotePage(start, task: task, into: base)
+                  let prot = r["prot"]?.intValue, (prot & 4) != 0 else { continue }
+            scanned += 1
+            guard let d = readRemote(bridge, address: start, size: 0x1000), d.count >= 0x1000 else { continue }
+            let magic = d.withUnsafeBytes { $0.load(as: UInt32.self) }
+            guard magic == 0xfeedfacf else { continue }
+            let ncmds: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: 16, as: UInt32.self) }
+            var off = 32
+            for _ in 0..<min(ncmds, 256) {
+                guard off + 8 <= 0x1000 else { break }
+                let cmd: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: off, as: UInt32.self) }
+                let size: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: off + 4, as: UInt32.self) }
+                guard size >= 8, off + Int(size) <= 0x1000 else { break }
+                if cmd == 0xd {
+                    let nameOff: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: off + 8, as: UInt32.self) }
+                    if nameOff >= 8 && nameOff < size {
+                        let s = d.subdata(in: (off + Int(nameOff))..<(off + Int(size)))
+                        if let name = String(data: s, encoding: .utf8), name.contains("UnityFramework") {
+                            UULOG(.info, "[UU-GAME]", "unity base=0x%llx scanned=%d/%d",
+                                  start, scanned, regions.count)
+                            return start
+                        }
+                    }
+                }
+                off += Int(size)
             }
-            guard ok else { continue }
-            let magic = UInt32(page[0]) | (UInt32(page[1]) << 8)
-                | (UInt32(page[2]) << 16) | (UInt32(page[3]) << 24)
-            if magic == 0xFAB1_1BAF {
-                metadataVA = start
-                metadataSize = end - start
-                UULOG(.info, "[UU-GAME]", "metadata found va=0x%llx size=%llu", start, end - start)
+        }
+        UULOG(.info, "[UU-GAME]", "unity base not found scanned=%d/%d", scanned, regions.count)
+        return 0
+    }
+
+    /// global-metadata.dat 是 mmap 的只读文件页，区间大小等于文件大小按页取整。
+    /// 文件已经通过 vnode 通道落盘，直接按 size 匹配区间，不再逐区读首页。
+    private func locateMetadataBySize(_ bridge: LaraBridge) {
+        guard metadataFileSize > 0 else { return }
+        let regions = bridge.regions(forTask: task)
+        regionCount = regions.count
+        for r in regions {
+            guard let s = r["start"]?.uint64Value,
+                  let e = r["end"]?.uint64Value, e > s else { continue }
+            let sz = e - s
+            if sz >= metadataFileSize && sz <= metadataFileSize + 0x4000 {
+                metadataVA = s
+                metadataSize = sz
+                UULOG(.info, "[UU-GAME]", "metadata region va=0x%llx size=%llu file=%llu",
+                      s, sz, metadataFileSize)
                 return
             }
         }
-        UULOG(.warn, "[UU-GAME]", "metadata not found regions=%d", regions.count)
+        UULOG(.warn, "[UU-GAME]", "metadata region not found file=%llu regions=%d",
+              metadataFileSize, regions.count)
     }
 
     private var probed = false
@@ -2153,12 +2201,16 @@ final class GameLink {
         guard !dumpedGameFiles,
               ProcessInfo.processInfo.environment["UU_DUMP_GAME"] == "1",
               KernelManager.shared.ready else { return }
-        dumpedGameFiles = true
         let bridge = KernelManager.shared.laraBridge
         guard bridge.prepareVFS() else {
-            UULOG(.warn, "[UU-GAME]", "vfs not ready, disk dump skipped")
+            // vfs_init 可能在内核刚就绪时失败，prepareVFS 内部有重试；这里不置位。
+            if Date().timeIntervalSince1970 - lastVfsLog > 10 {
+                lastVfsLog = Date().timeIntervalSince1970
+                UULOG(.warn, "[UU-GAME]", "vfs not ready, retry later")
+            }
             return
         }
+        dumpedGameFiles = true
         let root = "/private/var/containers/Bundle/Application"
         let entries = bridge.vfsListDir(root)
         UULOG(.info, "[UU-GAME]", "vfs list %@ entries=%d", root, entries.count)
@@ -2190,6 +2242,9 @@ final class GameLink {
             UULOG(.info, "[UU-GAME]", "vfs dump %@ ok=%d bytes=%llu sec=%.1f",
                   (from as NSString).lastPathComponent, ok ? 1 : 0, bytes,
                   Date().timeIntervalSince(t0))
+            if ok, to.hasSuffix("global-metadata.dat") {
+                metadataFileSize = bytes
+            }
         }
     }
 
@@ -2286,6 +2341,114 @@ final class GameLink {
         }
     }
 
+    // MARK: - 内存镜像 dump（绕过 FairPlay）
+
+    /// 优先走伪造 task port 一次读大块；失败再退回逐页 copyRemotePage。
+    /// 返回的 Data 长度始终等于 size（失败页补 0），调用方按段回填文件。
+    private func readRemote(_ bridge: LaraBridge, address: UInt64, size: Int) -> Data? {
+        guard size > 0 else { return Data() }
+        if taskPort != 0,
+           let d = bridge.read(taskPort: taskPort, address: address, size: UInt64(size)),
+           d.count == size {
+            return d
+        }
+        var out = Data(count: size)
+        let ok: Bool = out.withUnsafeMutableBytes { buf -> Bool in
+            guard let base = buf.baseAddress else { return false }
+            var off = 0
+            while off < size {
+                let p = base.advanced(by: off)
+                let n = min(0x1000, size - off)
+                if !bridge.copyRemotePage(address + UInt64(off), task: task, into: p) {
+                    memset(p, 0, n)
+                }
+                off += 0x1000
+            }
+            return true
+        }
+        return ok ? out : nil
+    }
+
+    private var dumpedUnityImage = false
+
+    /// UU_DUMP_UNITY=1：把已解密的 UnityFramework 从游戏进程内存整段落盘。
+    /// App Store 包在磁盘上 __TEXT 是 FairPlay 加密的（cryptid=1），只有内存镜像
+    /// 可读；这里按 LC_SEGMENT_64 的 fileoff 逐段回填，产出可直接喂 Il2CppDumper
+    /// 的 Mach-O。文件落 Documents/UnityFramework.mem。
+    func dumpUnityImageIfRequested(_ bridge: LaraBridge) {
+        guard !dumpedUnityImage,
+              ProcessInfo.processInfo.environment["UU_DUMP_UNITY"] == "1",
+              attached, unityBase != 0 else { return }
+        dumpedUnityImage = true
+        if taskPort == 0 { taskPort = bridge.createTaskPort(forTask: task) }
+
+        guard let head = readRemote(bridge, address: unityBase, size: 0x4000),
+              head.count == 0x4000 else {
+            UULOG(.warn, "[UU-GAME]", "unity image: header read failed base=0x%llx", unityBase)
+            return
+        }
+        let magic = head.withUnsafeBytes { $0.load(as: UInt32.self) }
+        guard magic == 0xfeedfacf else {
+            UULOG(.warn, "[UU-GAME]", "unity image: magic=0x%08x not MH_MAGIC_64", magic)
+            return
+        }
+        let ncmds: UInt32 = head.withUnsafeBytes { $0.load(fromByteOffset: 16, as: UInt32.self) }
+        var segs: [(String, UInt64, UInt64, UInt64)] = [] // name, vmaddr, fileoff, filesize
+        var off = 32
+        for _ in 0..<min(ncmds, 256) {
+            guard off + 8 <= head.count else { break }
+            let cmd: UInt32 = head.withUnsafeBytes { $0.load(fromByteOffset: off, as: UInt32.self) }
+            let size: UInt32 = head.withUnsafeBytes { $0.load(fromByteOffset: off + 4, as: UInt32.self) }
+            guard size >= 8, off + Int(size) <= head.count else { break }
+            if cmd == 0x19 {
+                let name = String(bytes: head[(off + 8)..<(off + 24)], encoding: .utf8)?
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\0")) ?? "?"
+                let vmaddr: UInt64 = head.withUnsafeBytes { $0.load(fromByteOffset: off + 24, as: UInt64.self) }
+                let fileoff: UInt64 = head.withUnsafeBytes { $0.load(fromByteOffset: off + 40, as: UInt64.self) }
+                let filesize: UInt64 = head.withUnsafeBytes { $0.load(fromByteOffset: off + 48, as: UInt64.self) }
+                segs.append((name, vmaddr, fileoff, filesize))
+            }
+            off += Int(size)
+        }
+        guard !segs.isEmpty else {
+            UULOG(.warn, "[UU-GAME]", "unity image: no segments")
+            return
+        }
+        let total = segs.map { $0.2 + $0.3 }.max() ?? 0
+        guard total > 0x1000, total < (1 << 31) else {
+            UULOG(.warn, "[UU-GAME]", "unity image: bad total=%llu", total)
+            return
+        }
+        let path = NSHomeDirectory() + "/Documents/UnityFramework.mem"
+        FileManager.default.createFile(atPath: path, contents: nil)
+        guard let fh = FileHandle(forWritingAtPath: path) else {
+            UULOG(.warn, "[UU-GAME]", "unity image: open failed %@", path)
+            return
+        }
+        fh.truncateFile(atOffset: total)
+        let t0 = Date()
+        for (name, vmaddr, fileoff, filesize) in segs where filesize > 0 {
+            var done: UInt64 = 0
+            var badChunks = 0
+            while done < filesize {
+                let chunk = min(UInt64(4 << 20), filesize - done)
+                guard let d = readRemote(bridge, address: unityBase + vmaddr + done, size: Int(chunk)) else {
+                    badChunks += 1
+                    done += chunk
+                    continue
+                }
+                fh.seek(toFileOffset: fileoff + done)
+                fh.write(d)
+                done += chunk
+            }
+            UULOG(.info, "[UU-GAME]", "unity image seg %@ file=0x%llx+0x%llx bad=%d",
+                  name, fileoff, filesize, badChunks)
+        }
+        fh.closeFile()
+        UULOG(.info, "[UU-GAME]", "unity image saved path=%@ size=%llu sec=%.1f",
+              path, total, Date().timeIntervalSince(t0))
+    }
+
     /// 把 global-metadata.dat 从游戏进程的 mmap 区间逐页落到 App 的 Documents。
     /// 60MB / 4KB ≈ 1.5 万页，会占用 rcQueue 一段时间；只在 UU_DUMP_META=1 时执行。
     private func dumpMetadataIfRequested(_ bridge: LaraBridge) {
@@ -2350,24 +2513,36 @@ enum GameForeground {
     /// 带超时的前台查询：函数本身是同步 XPC，SpringBoard 忙的时候会长时间
     /// 不返回。放到全局队列 + 信号量超时，超时返回 nil，调用方继续跑。
     static func frontmostBundle(timeout: TimeInterval = 0.8) -> String? {
-        guard let fn = frontmostFn else { return nil }
-        busyLock.lock()
-        if busy { busyLock.unlock(); return nil }
-        busy = true
-        busyLock.unlock()
-        let sem = DispatchSemaphore(value: 0)
-        var result: String?
-        DispatchQueue.global(qos: .utility).async {
-            if let value = fn() {
-                result = value.takeRetainedValue() as String
-            }
+        // iOS 18：SBS 符号还在但 XPC 返回 nil，必须靠 FBS 布局监视兜底。
+        LaraBridge.uu_startLayoutMonitor()
+        if let fn = frontmostFn {
             busyLock.lock()
-            busy = false
-            busyLock.unlock()
-            sem.signal()
+            if !busy {
+                busy = true
+                busyLock.unlock()
+                let sem = DispatchSemaphore(value: 0)
+                var result: String?
+                DispatchQueue.global(qos: .utility).async {
+                    if let value = fn() {
+                        result = value.takeRetainedValue() as String
+                    }
+                    busyLock.lock()
+                    busy = false
+                    busyLock.unlock()
+                    sem.signal()
+                }
+                if sem.wait(timeout: .now() + timeout) != .timedOut,
+                   let raw = result, !raw.isEmpty {
+                    return raw
+                }
+            } else {
+                busyLock.unlock()
+            }
         }
-        if sem.wait(timeout: .now() + timeout) == .timedOut { return nil }
-        return result
+        if let fbs = LaraBridge.uu_frontBundleFromLayout(), !fbs.isEmpty {
+            return fbs
+        }
+        return nil
     }
 
     /// 只认原始前台 bundle。取不到时默认 false —— 不能用「进程存在」兜底，

@@ -20,6 +20,7 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
                                             mach_vm_size_t *outsize);
 #import <fcntl.h>
 #import <unistd.h>
+#import <objc/message.h>
 
 /*
  * C 回调不能用 [LaraBridge shared]：如果 lara 在 ds_set_log_callback 注册
@@ -296,7 +297,7 @@ static void uu_seed_kernelcache(void) {
         struct vmmapentry ve = {0};
         ds_kreadbuf(entry, &ve, sizeof(ve));
         if (ve.is_sub_map || ve.vme_kernel_object) return;
-        [out addObject:@{ @"start": @(start), @"end": @(end) }];
+        [out addObject:@{ @"start": @(start), @"end": @(end), @"prot": @(ve.protection) }];
     });
     return out;
 }
@@ -304,14 +305,19 @@ static void uu_seed_kernelcache(void) {
 #pragma mark - 内核 vnode 文件通道
 
 - (BOOL)prepareVFS {
-    static BOOL prepared = NO;
     static BOOL ready = NO;
-    if (prepared) return ready;
-    prepared = YES;
+    static int attempts = 0;
+    static NSTimeInterval lastTry = 0;
+    if (ready) return YES;
+    if (attempts >= 6) return NO;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - lastTry < 2.0) return NO;
+    lastTry = now;
+    attempts++;
     if (!ds_is_ready()) return NO;
     int rc = vfs_init();
     ready = (rc == 0) && vfs_isready();
-    uu_trace(ready ? "bridge: vfs ready" : "bridge: vfs init failed");
+    uu_trace(ready ? "bridge: vfs ready" : "bridge: vfs init failed (will retry)");
     return ready;
 }
 
@@ -447,6 +453,68 @@ static uint32_t gForgedOrigBits = 0;
         gForgedIPC = 0;
     }
     mach_port_deallocate(mach_task_self(), (mach_port_t)port);
+}
+
+#pragma mark - 前台 App 监视（FrontBoardServices）
+
+/*
+ * SBSCopyFrontmostApplicationDisplayIdentifier 在 iOS 18 上返回 nil（符号还在，
+ * 但 XPC 不再给结果），绘制闸门因此永远打不开。FBSDisplayLayoutMonitor 是
+ * SpringBoard 自己用的公开面：任何 App 都能拿到当前显示布局的元素列表，
+ * 每个元素带 bundleIdentifier 与 level，level 最大的就是最前台窗口。
+ */
+static id gLayoutMonitor = nil;
+static NSString *gFrontBundle = nil;
+static NSLock *gLayoutLock = nil;
+
++ (void)uu_startLayoutMonitor {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gLayoutLock = [NSLock new];
+        Class cfgCls = NSClassFromString(@"FBSDisplayLayoutMonitorConfiguration");
+        Class monCls = NSClassFromString(@"FBSDisplayLayoutMonitor");
+        if (!cfgCls || !monCls) {
+            uu_trace("layout: FBS classes missing");
+            return;
+        }
+        SEL cfgSel = NSSelectorFromString(@"configurationForDefaultMainDisplayMonitor");
+        id cfg = ((id (*)(id, SEL))objc_msgSend)(cfgCls, cfgSel);
+        if (!cfg) {
+            uu_trace("layout: config nil");
+            return;
+        }
+        void (^handler)(id, id) = ^(id monitor, id ctx) {
+            @try {
+                id layout = ((id (*)(id, SEL))objc_msgSend)(monitor, NSSelectorFromString(@"currentLayout"));
+                NSArray *elements = ((id (*)(id, SEL))objc_msgSend)(layout, NSSelectorFromString(@"elements"));
+                NSString *best = nil;
+                double bestLevel = -1e9;
+                for (id el in elements) {
+                    NSString *bid = ((id (*)(id, SEL))objc_msgSend)(el, NSSelectorFromString(@"bundleIdentifier"));
+                    if (![bid isKindOfClass:[NSString class]] || bid.length == 0) continue;
+                    double lv = ((double (*)(id, SEL))objc_msgSend)(el, NSSelectorFromString(@"level"));
+                    if (!best || lv >= bestLevel) { best = bid; bestLevel = lv; }
+                }
+                [gLayoutLock lock];
+                gFrontBundle = [best copy];
+                [gLayoutLock unlock];
+            } @catch (NSException *e) {
+                uu_trace("layout: handler exception");
+            }
+        };
+        ((void (*)(id, SEL, id))objc_msgSend)(cfg, NSSelectorFromString(@"setTransitionHandler:"), handler);
+        gLayoutMonitor = ((id (*)(id, SEL, id))objc_msgSend)(monCls,
+                            NSSelectorFromString(@"monitorWithConfiguration:"), cfg);
+        uu_trace(gLayoutMonitor ? "layout: monitor started" : "layout: monitor nil");
+    });
+}
+
++ (NSString *)uu_frontBundleFromLayout {
+    if (!gLayoutLock) return nil;
+    [gLayoutLock lock];
+    NSString *s = gFrontBundle;
+    [gLayoutLock unlock];
+    return s;
 }
 
 @end
