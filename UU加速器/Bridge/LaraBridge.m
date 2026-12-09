@@ -7,7 +7,12 @@
 #import "darksword.h"
 #import "offsets.h"
 #import "utils.h"
+#import "vm.h"
+#import "vfs.h"
+#import "vnode.h"
 #import <mach/mach.h>
+#import <fcntl.h>
+#import <unistd.h>
 
 /*
  * C 回调不能用 [LaraBridge shared]：如果 lara 在 ds_set_log_callback 注册
@@ -185,6 +190,197 @@ static void uu_seed_kernelcache(void) {
 - (uint64_t)kobjectForIpcPort:(uint64_t)port {
     if (!ds_is_ready() || !port) return 0;
     return ds_kreadptr(port + off_ipc_port_ip_kobject);
+}
+
+#pragma mark - 跨进程读（游戏内存）
+
+- (BOOL)copyRemotePage:(uint64_t)address task:(uint64_t)task into:(void *)buffer {
+    if (!ds_is_ready() || !task || !buffer) return NO;
+    // 用户态 VA 上限（arm64 用户空间 < 2^47），内核地址不走这条路。
+    if (address == 0 || address >= 0x0000800000000000ULL) return NO;
+
+    uint64_t map = task_get_vm_map(task);
+    if (!map) return NO;
+
+    uint64_t page = address & ~0xFFFULL;
+    // 子映射 / 内核对象不能走 pager 映射：vme_object 字段此时是 submap 指针，
+    // 当成 vm_object 解引用会读到非法内核地址（set_target_kaddr 抛异常）。
+    uint64_t entry = vmmapfindentry(map, page);
+    if (!entry) return NO;
+    struct vmmapentry ve = {0};
+    ds_kreadbuf(entry, &ve, sizeof(ve));
+    if (ve.is_sub_map || ve.vme_kernel_object) return NO;
+
+    struct vmshmem sh = {0};
+    @try {
+        sh = vmmapremotepage(map, page);
+    } @catch (NSException *e) {
+        // set_target_kaddr 对非法 vm_object 会抛 dsexception；这里吞掉并跳过该页，
+        // 不能让一次探测把整个 App 带走。
+        return NO;
+    }
+    if (!sh.used || !sh.localAddress) {
+        if (sh.port) mach_port_deallocate(mach_task_self(), (mach_port_t)sh.port);
+        return NO;
+    }
+    memcpy(buffer, (void *)(uintptr_t)sh.localAddress, 0x1000);
+    mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)sh.localAddress, 0x1000);
+    if (sh.port) mach_port_deallocate(mach_task_self(), (mach_port_t)sh.port);
+    return YES;
+}
+
+- (uint64_t)findModuleBaseInTask:(uint64_t)task matching:(NSString *)needle {
+    if (!ds_is_ready() || !task || needle.length == 0) return 0;
+    uint64_t map = task_get_vm_map(task);
+    if (!map) return 0;
+
+    const char *want = needle.UTF8String;
+    __block uint64_t found = 0;
+    uint8_t *page = malloc(0x1000);
+    if (!page) return 0;
+
+    vmmapiterateentries(map, ^(uint64_t start, uint64_t end, uint64_t entry, BOOL *stop) {
+        if (found) { *stop = YES; return; }
+        if (end <= start || (end - start) < 0x4000) return;
+        if (![self copyRemotePage:start task:task into:page]) return;
+
+        uint32_t magic = *(uint32_t *)page;
+        BOOL is64 = (magic == 0xfeedfacf);
+        if (!is64 && magic != 0xfeedface) return;
+
+        uint32_t ncmds = *(uint32_t *)(page + 16);
+        uint32_t sizeofcmds = *(uint32_t *)(page + 20);
+        if (ncmds == 0 || ncmds > 512 || sizeofcmds < 8 || sizeofcmds > 0x3000) return;
+
+        uint32_t off = is64 ? 32 : 28;
+        for (uint32_t i = 0; i < ncmds; i++) {
+            if (off + 8 > 0x1000) break;
+            uint32_t cmd = *(uint32_t *)(page + off);
+            uint32_t cmdsize = *(uint32_t *)(page + off + 4);
+            if (cmdsize < 8 || off + cmdsize > 0x1000) break;
+            if (cmd == 0xd) { // LC_ID_DYLIB
+                uint32_t nameOff = *(uint32_t *)(page + off + 8);
+                if (nameOff >= 8 && nameOff < cmdsize) {
+                    const char *name = (const char *)(page + off + nameOff);
+                    if (strstr(name, want)) {
+                        found = start;
+                        *stop = YES;
+                        return;
+                    }
+                }
+            }
+            off += cmdsize;
+        }
+    });
+
+    free(page);
+    return found;
+}
+
+- (NSArray<NSDictionary<NSString *, NSNumber *> *> *)regionsForTask:(uint64_t)task {
+    if (!ds_is_ready() || !task) return @[];
+    uint64_t map = task_get_vm_map(task);
+    if (!map) return @[];
+
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:512];
+    vmmapiterateentries(map, ^(uint64_t start, uint64_t end, uint64_t entry, BOOL *stop) {
+        if (out.count >= 4096) { *stop = YES; return; }
+        if (end <= start) return;
+        struct vmmapentry ve = {0};
+        ds_kreadbuf(entry, &ve, sizeof(ve));
+        if (ve.is_sub_map || ve.vme_kernel_object) return;
+        [out addObject:@{ @"start": @(start), @"end": @(end) }];
+    });
+    return out;
+}
+
+#pragma mark - 内核 vnode 文件通道
+
+- (BOOL)prepareVFS {
+    static BOOL prepared = NO;
+    static BOOL ready = NO;
+    if (prepared) return ready;
+    prepared = YES;
+    if (!ds_is_ready()) return NO;
+    int rc = vfs_init();
+    ready = (rc == 0) && vfs_isready();
+    uu_trace(ready ? "bridge: vfs ready" : "bridge: vfs init failed");
+    return ready;
+}
+
+- (NSArray<NSString *> *)vfsListDir:(NSString *)path {
+    if (![self prepareVFS] || path.length == 0) return @[];
+    vfs_entry_t *entries = NULL;
+    int count = 0;
+    if (vfs_listdir(path.UTF8String, &entries, &count) != 0 || !entries) return @[];
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+    for (int i = 0; i < count; i++) {
+        NSString *name = [NSString stringWithUTF8String:entries[i].name];
+        if (name.length) [out addObject:name];
+    }
+    vfs_freelisting(entries);
+    return out;
+}
+
+/// 把 from 的 vnode v_data 临时重定向到 to（本 App Documents 下的空文件），
+/// 这样 open(to) 读到的是 from 的内容 —— 完全绕开沙盒对 from 的路径限制。
+/// 读取完成后恢复 v_data，并删除中间空文件。
+- (BOOL)dumpFileViaRedirect:(NSString *)from to:(NSString *)to bytes:(uint64_t *)bytes {
+    if (![self prepareVFS] || from.length == 0 || to.length == 0) return NO;
+
+    uint64_t fromVnode = vfs_resolve_vnode(from.UTF8String);
+    if (!fromVnode) {
+        uu_trace("bridge: vfs resolve from failed");
+        return NO;
+    }
+    [[NSFileManager defaultManager] createFileAtPath:to contents:nil attributes:nil];
+    uint64_t toVnode = vfs_resolve_vnode(to.UTF8String);
+    if (!toVnode) {
+        uu_trace("bridge: vfs resolve to failed");
+        return NO;
+    }
+
+    uint64_t origData = ds_kread64(toVnode + off_vnode_v_data);
+    uint64_t fromData = ds_kread64(fromVnode + off_vnode_v_data);
+    if (!fromData) {
+        uu_trace("bridge: vfs from v_data is null");
+        return NO;
+    }
+    ds_kwrite64(toVnode + off_vnode_v_data, fromData);
+
+    NSString *part = [to stringByAppendingString:@".part"];
+    [[NSFileManager defaultManager] removeItemAtPath:part error:nil];
+    int inFd = open(to.UTF8String, O_RDONLY);
+    BOOL ok = NO;
+    uint64_t total = 0;
+    if (inFd >= 0) {
+        int outFd = open(part.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (outFd >= 0) {
+            uint8_t *buf = malloc(1 << 20);
+            if (buf) {
+                ssize_t n = 0;
+                while ((n = pread(inFd, buf, 1 << 20, (off_t)total)) > 0) {
+                    ssize_t w = write(outFd, buf, (size_t)n);
+                    if (w != n) break;
+                    total += (uint64_t)n;
+                }
+                free(buf);
+                ok = total > 0;
+            }
+            close(outFd);
+        }
+        close(inFd);
+    }
+
+    ds_kwrite64(toVnode + off_vnode_v_data, origData);
+    [[NSFileManager defaultManager] removeItemAtPath:to error:nil];
+    if (ok) {
+        [[NSFileManager defaultManager] moveItemAtPath:part toPath:to error:nil];
+        if (bytes) *bytes = total;
+    } else {
+        [[NSFileManager defaultManager] removeItemAtPath:part error:nil];
+    }
+    return ok;
 }
 
 @end

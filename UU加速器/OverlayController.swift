@@ -35,6 +35,8 @@ final class OverlayController {
 
     private let overlayLock = NSRecursiveLock()
     private let rcQueue = DispatchQueue(label: "com.yourteam.uuapp.rc", qos: .utility)
+    /// 前台判定专用：SBS 是同步 XPC，必须离开 rcQueue，否则会拖死整条远程调用链。
+    private let gateQueue = DispatchQueue(label: "com.yourteam.uuapp.gate", qos: .utility)
     private let rcQueueKey = DispatchSpecificKey<UInt8>()
 
     private var _state: UUOverlayState = .idle
@@ -54,6 +56,11 @@ final class OverlayController {
     private var _drawPushedBits: UInt32 = .max
     private var _lastInGame = false
     private var _gameGateTick = 0
+    private var _gateLogTick = 0
+    private var _gateInFlight = false
+    private var _tickLogTick = 0
+    private var _drawFrames = 0
+    private var _lastDrawPushAt: TimeInterval = 0
     private var _lastToggleAt: TimeInterval = 0
     private var _panelDemoScheduled = false
     private var _respringRecoveries = 0
@@ -276,6 +283,8 @@ final class OverlayController {
         }
 
         startTimers()
+        // 调试：从设备磁盘直接 dump 王者 IL2CPP 文件（vnode 重定向，不依赖沙盒逃逸）。
+        GameLink.shared.dumpGameFilesIfRequested()
 
         // 心跳定时器会被 30ms 的 poll 挤在同一串行队列上饿死（实测 tick 不来），
         // 所以安装完成先同步推一次绘制配置，后续由 pollTick 计数兜底。
@@ -427,24 +436,102 @@ final class OverlayController {
         overlayLock.lock()
         let overlay = _overlay
         overlayLock.unlock()
-        overlay?.poll()
-
-        // 绘制配置/贴图同步：poll 每 30ms 一次，每 30 次（≈0.9s）查一次位图变化。
         _pollTick += 1
         _gameGateTick += 1
-        // 前台判定：每 15 tick（≈0.45s）一次。绘制只在目标游戏前台时可见，
+        _tickLogTick += 1
+
+        // RemoteCall 往返是这条队列上最贵的操作：pollPan 每 tick 要读一次
+        // UIPanGestureRecognizer.state。30ms 一次会在游戏转场/SpringBoard 忙时
+        // 把 rcQueue 堵死（19:01 真机：18:59:40 之后 115s 没有任何 tick 日志，
+        // 绘制闸门一次都没跑到）。降到 10Hz，触摸判定仍然够用。
+        if _pollTick % 3 == 0 { overlay?.poll() }
+
+        // 绘制配置/贴图同步：poll 每 30ms 一次，每 6 次（≈180ms）推一帧。
+        // 连续推流而不是「等开关变化」——开关不变时贴图里的实体位置仍在变，
+        // 只在 bits 变化时推会让整层看起来是死的（用户 19:0x 反馈）。
+        // 前台判定：每 30 tick（≈0.9s）一次，且走独立队列 + 超时，绝不在
+        // rcQueue 上直接调 SBS（那是同步 XPC，SpringBoard 忙时会挂住整条链）。
         // 回桌面/回 UU App 立即隐藏（用户 18:4x：绘制不能一直挂在 App 上）。
-        if _gameGateTick % 15 == 0 { syncGameGate() }
-        if _pollTick % 30 == 0 {
+        if _gameGateTick % 30 == 0 { syncGameGate() }
+        // 调试探针：不依赖前台闸门，直接把 attach / 模块 / metadata 结果落日志。
+        // 只在 UU_GAME_PROBE=1 时启用，正常路径零开销。
+        if _gameGateTick % 30 == 0,
+           ProcessInfo.processInfo.environment["UU_GAME_PROBE"] == "1" {
+            GameLink.shared.refresh(force: true)
+            GameLink.shared.probe()
+        }
+        if _pollTick % 12 == 0 {
             syncDraw(force: false)
         }
+        // 存活心跳：App 退后台后如果被系统挂起，这条日志会断，用来区分
+        // 「绘制没数据」和「进程根本没在跑」。
+        if _tickLogTick % 300 == 0 { logTick() }
+        // SpringBoard 的 idle timer 会被策略层周期性重置，9s 重压一次，
+        // 覆盖「App 在后台、整机 30s 自动锁屏」。
+        if _tickLogTick % 600 == 0 { reassertIdleTimer() }
+    }
+
+    private func logTick() {
+        let bits = UUControlPanel.shared.drawBits()
+        UULOG(.info, "[UU-TICK]", "alive inGame=%d bits=0x%08x frames=%d ports=%d uni=0x%llx md=0x%llx",
+              _lastInGame ? 1 : 0, bits, _drawFrames, portCount(),
+              GameLink.shared.unityBase, GameLink.shared.metadataVA)
+    }
+
+    /// Mach 端口名数量：RemoteCall 每次往返都会碰端口，泄漏时这条曲线会单调上升。
+    /// 19:01 真机 EXC_RESOURCE PORT_SPACE（limit 131072）就是靠它提前发现。
+    private func portCount() -> Int {
+        var names: mach_port_name_array_t? = nil
+        var namesCount: mach_msg_type_number_t = 0
+        var types: mach_port_type_array_t? = nil
+        var typesCount: mach_msg_type_number_t = 0
+        let kr = mach_port_names(mach_task_self_, &names, &namesCount, &types, &typesCount)
+        guard kr == KERN_SUCCESS else { return -1 }
+        if let names, namesCount > 0 {
+            let bytes = vm_size_t(namesCount) * vm_size_t(MemoryLayout<mach_port_name_t>.size)
+            vm_deallocate(mach_task_self_, vm_address_t(UInt(bitPattern: names)), bytes)
+        }
+        if let types, typesCount > 0 {
+            let bytes = vm_size_t(typesCount) * vm_size_t(MemoryLayout<mach_port_type_t>.size)
+            vm_deallocate(mach_task_self_, vm_address_t(UInt(bitPattern: types)), bytes)
+        }
+        return Int(namesCount)
+    }
+
+    private func reassertIdleTimer() {
+        overlayLock.lock()
+        let ov = _overlay
+        overlayLock.unlock()
+        _ = ov?.setSpringBoardIdleTimerDisabled(true)
     }
 
     /// 前台 App 闸门：只有目标游戏在最前时才让绘制层可见。
     private func syncGameGate() {
+        if _gateInFlight { return }
+        _gateInFlight = true
         let bundle = UUChainDriver.shared.activeGameBundleID
         let proc = UUChainDriver.shared.activeGameProcName
-        let inGame = GameForeground.isTargetFrontmost(bundle: bundle, proc: proc)
+        gateQueue.async { [weak self] in
+            guard let self else { return }
+            // 同步 XPC 放到独立队列，0.8s 超时；超时当 nil，绝不拖住 rcQueue。
+            let raw = GameForeground.frontmostBundle(timeout: 0.8)
+            let inGame = GameForeground.isTargetFrontmost(raw: raw, bundle: bundle, proc: proc)
+            self.rcQueue.async {
+                self._gateInFlight = false
+                self.applyGameGate(inGame, raw: raw, bundle: bundle, proc: proc)
+            }
+        }
+    }
+
+    /// 只在 rcQueue 上调用。
+    private func applyGameGate(_ inGame: Bool, raw: String?, bundle: String?, proc: String?) {
+        _gateLogTick += 1
+        // 每 4 次（≈3.6s）落一条原始值：闸门不翻转时能直接看到是 nil、
+        // 还是 bundle 不匹配，而不是靠猜。
+        if _gateLogTick % 4 == 1 {
+            UULOG(.info, "[UU-GATE]", "raw=%@ target=%@ proc=%@ inGame=%d",
+                  raw ?? "nil", bundle ?? "-", proc ?? "-", inGame ? 1 : 0)
+        }
         if inGame == _lastInGame { return }
         _lastInGame = inGame
         UULOG(.info, "[UU-DRAW]", "game foreground=%d bundle=%@ proc=%@",
@@ -646,18 +733,27 @@ final class OverlayController {
             ov?.setDrawVisible(false)
             return
         }
+        // 每帧都探一次游戏进程（内部 2s 节流）：模块基址 / metadata 只解析一次，
+        // 之后 snapshot() 直接按偏移表读实体。
+        GameLink.shared.refresh()
+        let entities = GameLink.shared.snapshot()
+        // 没有真实实体时只维持 0.5Hz 的 HUD 骨架刷新：RemoteCall 每次往返都会
+        // 消耗端口，4Hz 空转会在 1 小时内撞 131072 端口上限（19:01 真机已复现）。
+        let now = Date().timeIntervalSince1970
+        if entities.isEmpty && !force && now - _lastDrawPushAt < 2.0 { return }
         let bits = UUControlPanel.shared.drawBits()
         if force || bits != _lastDrawBits {
             _lastDrawBits = bits
             UUControlPanel.shared.sendDrawConfig()
         }
-        if force || bits != _drawPushedBits {
-            _drawPushedBits = bits
-            pushDrawTexture()
+        // 连续刷新：bits 不变也要重推，贴图里的实体每帧都在动。
+        if bits != 0 {
+            _lastDrawPushAt = now
+            pushDrawTexture(entities: entities)
         }
     }
 
-    private func pushDrawTexture() {
+    private func pushDrawTexture(entities: [AXHUDEntity]) {
         overlayLock.lock()
         let overlay = _overlay
         overlayLock.unlock()
@@ -692,7 +788,8 @@ final class OverlayController {
                              skillSize: panel.values["技能大小"] ?? 22,
                              skillX: panel.values["技能位置 X"] ?? 246,
                              skillY: panel.values["技能位置 Y"] ?? 36,
-                             kill: panel.killPoint)
+                             kill: panel.killPoint,
+                             entities: entities)
         // 1x 编码：2x 整屏 PNG 要 59KB、编码 + RemoteCall 往返约 4s，
         // 而 App 在 success 后 ~1.5s 就进后台，来不及推完（10:34 实测）。
         // 1x 后 PNG 约 15KB，整条链路压到 1s 内，前台窗口内能落图。
@@ -702,6 +799,7 @@ final class OverlayController {
         }
         let ok = overlay.updateDrawTexture(png, size: size)
         overlay.setDrawVisible(true)
+        _drawFrames += 1
         UULOG(.info, "[UU-DRAW]", "texture push bits=0x%08x bytes=%d ok=%d",
               bits, png.count, ok ? 1 : 0)
     }
@@ -1797,6 +1895,19 @@ final class AXHUDCanvasImageRenderer {
 
 /// 场景构建：与 HUDSpringBoard.m 的 uu_render_draw_frame 逐条对齐，
 /// 只是把「6 条 CA 原语」换成「6 条位图原语」。
+///
+/// 数据来源：entities 由 GameLink 从 smoba 进程内存读出（屏幕坐标 + 小地图 UV）。
+/// 空数组 = 当前没有真实数据，只画 HUD 骨架，不画任何演示敌人——
+/// 绘制层不能是「死的」，也不能拿假坐标糊弄。
+struct AXHUDEntity {
+    var screen: CGPoint
+    var mapUV: CGPoint
+    var hp: CGFloat
+    var heroId: Int
+    var team: Int          // 1 = 敌方英雄, 2 = 野怪, 0 = 自己
+    var visible: Bool
+}
+
 enum AXHUDDrawScene {
     static let designW: CGFloat = 557
     static let designH: CGFloat = 360
@@ -1807,28 +1918,27 @@ enum AXHUDDrawScene {
                       size: CGSize,
                       mapSize: CGFloat, mapX: CGFloat, mapY: CGFloat,
                       skillSize: CGFloat, skillX: CGFloat, skillY: CGFloat,
-                      kill: CGPoint?) {
+                      kill: CGPoint?,
+                      entities: [AXHUDEntity] = []) {
         let w = size.width, h = size.height
         let c = accent.withAlphaComponent(0.95)
         let cd = accent.withAlphaComponent(0.45)
         let warn = UIColor(red: 1.0, green: 0.36, blue: 0.30, alpha: 0.95)
+        let hpGood = UIColor(red: 0.35, green: 0.95, blue: 0.45, alpha: 0.95)
 
         func dx(_ v: CGFloat) -> CGFloat { v / designW * w }
         func dy(_ v: CGFloat) -> CGFloat { v / designH * h }
         func dp(_ p: CGPoint) -> CGPoint { CGPoint(x: dx(p.x), y: dy(p.y)) }
 
-        // 演示采样点（真实坐标由内存读取层替换）
-        let enemyUV: [CGPoint] = [CGPoint(x: 0.28, y: 0.42),
-                                  CGPoint(x: 0.62, y: 0.55),
-                                  CGPoint(x: 0.75, y: 0.30)]
-        let monsterUV: [CGPoint] = [CGPoint(x: 0.20, y: 0.70),
-                                    CGPoint(x: 0.80, y: 0.72)]
+        let enemies = entities.filter { $0.team == 1 && $0.visible }
+        let monsters = entities.filter { $0.team == 2 }
 
         let ms = dx(mapSize > 0 ? mapSize : 124)
         let mo = dp(CGPoint(x: mapX, y: mapY))
         let mr = CGRect(x: mo.x, y: mo.y, width: ms, height: ms)
 
-        if bits & (1 << 0) != 0 {          // 小地图绘制
+        // 小地图框 + 三分格：HUD 骨架，无数据时也画。
+        if bits & (1 << 0) != 0 {
             r.addRect(mr, color: c, rounding: 4, flags: 0, thickness: 1.5)
             for i in 1..<3 {
                 let t = mr.minX + ms * CGFloat(i) / 3
@@ -1842,31 +1952,27 @@ enum AXHUDDrawScene {
                       to: CGPoint(x: mr.maxX, y: mr.minY), color: cd, thickness: 1.0)
         }
 
-        if bits & (1 << 4) != 0 {          // 小地图兵线
-            r.addLine(from: CGPoint(x: mr.minX, y: mr.maxY - ms * 0.1),
-                      to: CGPoint(x: mr.maxX - ms * 0.15, y: mr.minY),
-                      color: UIColor(red: 0.95, green: 0.78, blue: 0.30, alpha: 0.85),
-                      thickness: 2.0)
-        }
-
-        if bits & (1 << 3) != 0 {          // 小地图野怪
-            for uv in monsterUV {
-                let p = CGPoint(x: mr.minX + ms * uv.x, y: mr.minY + ms * uv.y)
+        // 野怪点：只有读到野怪实体才画。
+        if bits & (1 << 3) != 0 {
+            for m in monsters {
+                let p = CGPoint(x: mr.minX + ms * m.mapUV.x, y: mr.minY + ms * m.mapUV.y)
                 r.addCircle(at: p, radius: ms * 0.035,
                             color: UIColor(red: 0.65, green: 0.90, blue: 0.45, alpha: 0.9),
                             filled: false, thickness: 1.2)
             }
         }
 
-        if bits & (1 << 12) != 0 {         // 小地图敌人视野
-            for uv in enemyUV {
-                let p = CGPoint(x: mr.minX + ms * uv.x, y: mr.minY + ms * uv.y)
+        // 敌方视野弧：真实敌人。
+        if bits & (1 << 12) != 0 {
+            for e in enemies {
+                let p = CGPoint(x: mr.minX + ms * e.mapUV.x, y: mr.minY + ms * e.mapUV.y)
                 r.addArc(at: p, radius: ms * 0.10, startAngle: 0,
                          endAngle: .pi, color: warn, thickness: 1.2)
             }
         }
 
-        if bits & (1 << 2) != 0 {          // 小地图回城
+        // 回城指示：只有读到实体才画（没有数据时不摆假弧）。
+        if bits & (1 << 2) != 0 && !entities.isEmpty {
             let p = CGPoint(x: mr.midX, y: mr.midY)
             r.addArc(at: p, radius: ms * 0.12, startAngle: -.pi / 2,
                      endAngle: .pi / 2,
@@ -1874,25 +1980,26 @@ enum AXHUDDrawScene {
                      thickness: 2.0)
         }
 
-        for (i, uv) in enemyUV.enumerated() {
-            let p = CGPoint(x: mr.minX + ms * uv.x, y: mr.minY + ms * uv.y)
+        // 小地图敌人点 + 血条：真实数据。
+        for e in enemies {
+            let p = CGPoint(x: mr.minX + ms * e.mapUV.x, y: mr.minY + ms * e.mapUV.y)
             if bits & (1 << 0) != 0 {
                 r.addCircle(at: p, radius: ms * 0.030, color: warn,
                             filled: true, thickness: 0)
             }
-            if bits & (1 << 1) != 0 {      // 小地图血量
+            if bits & (1 << 1) != 0 {
                 let bw = ms * 0.16, bh: CGFloat = 2.5
                 let bg = CGRect(x: p.x - bw / 2, y: p.y - ms * 0.075, width: bw, height: bh)
                 r.addRect(bg, color: UIColor(white: 0.15, alpha: 0.85),
                           rounding: 1, flags: 1, thickness: 0)
-                let fg = CGRect(x: bg.minX, y: bg.minY,
-                                width: bw * (0.35 + 0.2 * CGFloat(i)), height: bh)
-                r.addRect(fg, color: UIColor(red: 0.35, green: 0.95, blue: 0.45, alpha: 0.95),
-                          rounding: 1, flags: 1, thickness: 0)
+                let ratio = max(0, min(1, e.hp))
+                let fg = CGRect(x: bg.minX, y: bg.minY, width: bw * ratio, height: bh)
+                r.addRect(fg, color: hpGood, rounding: 1, flags: 1, thickness: 0)
             }
         }
 
-        if bits & (1 << 5) != 0 {          // 召唤师技能
+        // 召唤师技能位：HUD 骨架（AX 的固定槽位），与游戏数据无关。
+        if bits & (1 << 5) != 0 {
             let rad = dx(skillSize) / 2
             let base = dp(CGPoint(x: skillX, y: skillY))
             for i in 0..<2 {
@@ -1903,43 +2010,290 @@ enum AXHUDDrawScene {
             }
         }
 
-        // 大地图
+        // 大地图：射线 / 方框 / 头像全部按实体屏幕坐标画。
         let center = CGPoint(x: w / 2, y: h * 0.62)
-        for (i, uv) in enemyUV.enumerated() {
-            let p = CGPoint(x: w * uv.x, y: h * uv.y)
-            if bits & (1 << 6) != 0 {      // 射线
+        for (i, e) in enemies.enumerated() {
+            let p = e.screen
+            if bits & (1 << 6) != 0 {
                 r.addLine(from: center, to: p, color: cd, thickness: 1.0)
             }
-            if bits & (1 << 7) != 0 {      // 方框
+            if bits & (1 << 7) != 0 {
                 r.addRect(CGRect(x: p.x - 23, y: p.y - 46, width: 46, height: 92),
                           color: warn, rounding: 3, flags: 0, thickness: 1.6)
             }
-            if bits & (1 << 8) != 0 {      // 头像
+            if bits & (1 << 8) != 0 {
                 let ap = CGPoint(x: p.x, y: p.y - 58)
                 r.addCircle(at: ap, radius: 14, color: c, filled: false, thickness: 1.2)
                 r.addText("\(i + 1)", position: ap, fontSize: 11, color: c)
             }
         }
 
-        let self0 = CGPoint(x: w * 0.5, y: h * 0.80)
-        if bits & (1 << 10) != 0 {         // 自身视野暴露点(兵线)
-            r.addCircle(at: CGPoint(x: self0.x - 70, y: self0.y + 26), radius: 5,
-                        color: UIColor(red: 0.95, green: 0.78, blue: 0.30, alpha: 0.95),
-                        filled: true, thickness: 0)
-        }
-        if bits & (1 << 11) != 0 {         // 自身视野暴露点(敌人)
-            r.addCircle(at: CGPoint(x: self0.x + 74, y: self0.y + 26), radius: 5,
-                        color: warn, filled: true, thickness: 0)
-        }
-
-        if bits & (1 << 9) != 0 {          // 斩杀敌人
-            var kp = CGPoint(x: w * 0.62, y: h * 0.55)
-            if let k = kill, k.x > 0 || k.y > 0 { kp = dp(k) }
+        // 斩杀框：用户在小地图上点选的目标点（真实输入，不是演示常量）。
+        if bits & (1 << 9) != 0, let k = kill, k.x > 0 || k.y > 0 {
+            let kp = dp(k)
             r.addRect(CGRect(x: kp.x - 26, y: kp.y - 52, width: 52, height: 104),
                       color: warn, rounding: 2, flags: 0, thickness: 2.0)
             r.addText("斩杀", position: CGPoint(x: kp.x, y: kp.y - 62),
                       fontSize: 12, color: warn)
         }
+    }
+}
+
+// MARK: - 游戏内存数据源（实时绘制）
+
+/// smoba（王者荣耀）进程的数据源门面。
+/// 已完成：进程 attach → UnityFramework 模块基址 → global-metadata 定位。
+/// 实体读取等偏移表校准后接在 snapshot()（流程见 docs/GAME_DATA_PIPELINE.md）。
+final class GameLink {
+    static let shared = GameLink()
+
+    private(set) var attached = false
+    private(set) var unityBase: UInt64 = 0
+    private(set) var metadataVA: UInt64 = 0
+    private(set) var metadataSize: UInt64 = 0
+    private(set) var regionCount = 0
+
+    private var proc: UInt64 = 0
+    private var task: UInt64 = 0
+    private var lastTry: TimeInterval = 0
+    private var lastLog: TimeInterval = 0
+    private var logged = false
+
+    private init() {}
+
+    /// 2s 节流；模块基址与 metadata 只解析一次，进程重启后自动重来。
+    func refresh(force: Bool = false) {
+        guard KernelManager.shared.ready else {
+            attached = false
+            return
+        }
+        let now = Date().timeIntervalSince1970
+        if !force && now - lastTry < 2.0 { return }
+        lastTry = now
+
+        let bridge = KernelManager.shared.laraBridge
+        let p = bridge.findProcessNamed("smoba")
+        guard p != 0 else {
+            if attached { UULOG(.info, "[UU-GAME]", "detach: smoba gone") }
+            proc = 0; task = 0; attached = false; unityBase = 0
+            metadataVA = 0; metadataSize = 0; logged = false
+            return
+        }
+        if p != proc {
+            proc = p
+            task = bridge.task(forProcess: p)
+            unityBase = 0; metadataVA = 0; metadataSize = 0
+            logged = false
+        }
+        if task == 0 { task = bridge.task(forProcess: proc) }
+        guard task != 0 else { return }
+
+        if unityBase == 0 {
+            unityBase = bridge.findModuleBase(inTask: task, matching: "UnityFramework")
+        }
+        attached = unityBase != 0
+        if attached && metadataVA == 0 { locateMetadata(bridge) }
+        if attached { probeIfNeeded() }
+        dumpGameFilesIfRequested()
+
+        if !logged || now - lastLog > 10 {
+            logged = true
+            lastLog = now
+            UULOG(.info, "[UU-GAME]", "attach proc=0x%llx task=0x%llx uni=0x%llx md=0x%llx size=%llu regions=%d",
+                  proc, task, unityBase, metadataVA, metadataSize, regionCount)
+        }
+    }
+
+    /// global-metadata.dat 在 Unity 里是 mmap 的只读文件页，首 4 字节固定
+    /// 0xFAB11BAF。按 region 首地址扫一遍，命中即记 VA + 区间大小。
+    private func locateMetadata(_ bridge: LaraBridge) {
+        let regions = bridge.regions(forTask: task)
+        regionCount = regions.count
+        var page = [UInt8](repeating: 0, count: 0x1000)
+        for r in regions {
+            guard let start = r["start"]?.uint64Value,
+                  let end = r["end"]?.uint64Value,
+                  end > start, end - start >= 0x1000 else { continue }
+            let ok: Bool = page.withUnsafeMutableBytes { buf -> Bool in
+                guard let base = buf.baseAddress else { return false }
+                return bridge.copyRemotePage(start, task: task, into: base)
+            }
+            guard ok else { continue }
+            let magic = UInt32(page[0]) | (UInt32(page[1]) << 8)
+                | (UInt32(page[2]) << 16) | (UInt32(page[3]) << 24)
+            if magic == 0xFAB1_1BAF {
+                metadataVA = start
+                metadataSize = end - start
+                UULOG(.info, "[UU-GAME]", "metadata found va=0x%llx size=%llu", start, end - start)
+                return
+            }
+        }
+        UULOG(.warn, "[UU-GAME]", "metadata not found regions=%d", regions.count)
+    }
+
+    private var probed = false
+    private var dumpedMetadata = false
+    private var dumpedModule = false
+    private var dumpedGameFiles = false
+
+    /// UU_DUMP_GAME=1：在内核 vnode 通道就绪后，把 smoba.app 里的
+    /// global-metadata.dat / UnityFramework / smoba 主程序复制到本 App 的 Documents。
+    /// 这样主机可以直接 `apps pull`，不用从 60MB 的 mmap 区间逐页读。
+    func dumpGameFilesIfRequested() {
+        guard !dumpedGameFiles,
+              ProcessInfo.processInfo.environment["UU_DUMP_GAME"] == "1",
+              KernelManager.shared.ready else { return }
+        dumpedGameFiles = true
+        let bridge = KernelManager.shared.laraBridge
+        guard bridge.prepareVFS() else {
+            UULOG(.warn, "[UU-GAME]", "vfs not ready, disk dump skipped")
+            return
+        }
+        let root = "/private/var/containers/Bundle/Application"
+        let entries = bridge.vfsListDir(root)
+        UULOG(.info, "[UU-GAME]", "vfs list %@ entries=%d", root, entries.count)
+        var bundle: String?
+        for e in entries {
+            let dir = root + "/" + e
+            let names = bridge.vfsListDir(dir)
+            if names.contains("smoba.app") {
+                bundle = dir + "/smoba.app"
+                break
+            }
+        }
+        guard let bundle else {
+            UULOG(.warn, "[UU-GAME]", "smoba.app not found under %@", root)
+            return
+        }
+        UULOG(.info, "[UU-GAME]", "smoba bundle=%@", bundle)
+
+        let docs = NSHomeDirectory() + "/Documents"
+        let jobs: [(String, String)] = [
+            (bundle + "/Data/Managed/Metadata/global-metadata.dat", docs + "/global-metadata.dat"),
+            (bundle + "/Frameworks/UnityFramework.framework/UnityFramework", docs + "/UnityFramework"),
+            (bundle + "/smoba", docs + "/smoba-main"),
+        ]
+        for (from, to) in jobs {
+            var bytes: UInt64 = 0
+            let t0 = Date()
+            let ok = bridge.dumpFileViaRedirect(from, to: to, bytes: &bytes)
+            UULOG(.info, "[UU-GAME]", "vfs dump %@ ok=%d bytes=%llu sec=%.1f",
+                  (from as NSString).lastPathComponent, ok ? 1 : 0, bytes,
+                  Date().timeIntervalSince(t0))
+        }
+    }
+
+    /// 一次性探针：模块基址 + metadata 头 + 段表。用于离线校准偏移。
+    func probe() {
+        probeIfNeeded()
+    }
+
+    private func probeIfNeeded() {
+        guard !probed, attached, metadataVA != 0 else { return }
+        probed = true
+        let bridge = KernelManager.shared.laraBridge
+        var head = [UInt8](repeating: 0, count: 64)
+        let ok: Bool = head.withUnsafeMutableBytes { buf in
+            guard let base = buf.baseAddress else { return false }
+            return bridge.copyRemotePage(metadataVA, task: task, into: base)
+        }
+        if ok {
+            let magic = String(format: "%02x%02x%02x%02x",
+                               head[0], head[1], head[2], head[3])
+            UULOG(.info, "[UU-GAME]", "metadata head magic=%@ va=0x%llx size=%llu",
+                  magic, metadataVA, metadataSize)
+        }
+        dumpModuleHeaderIfRequested(bridge)
+        dumpMetadataIfRequested(bridge)
+    }
+
+    /// 把 UnityFramework 的 Mach-O 头 + 段表落盘/落日志：后续按 __TEXT 区间
+    /// 从游戏进程 dump 代码段，交给 Il2CppDumper。
+    private func dumpModuleHeaderIfRequested(_ bridge: LaraBridge) {
+        guard !dumpedModule,
+              ProcessInfo.processInfo.environment["UU_DUMP_MODULE"] == "1",
+              unityBase != 0 else { return }
+        dumpedModule = true
+        var head = [UInt8](repeating: 0, count: 0x4000)
+        let ok: Bool = head.withUnsafeMutableBytes { buf in
+            guard let base = buf.baseAddress else { return false }
+            return bridge.copyRemotePage(unityBase, task: task, into: base)
+        }
+        guard ok else {
+            UULOG(.warn, "[UU-GAME]", "module header read failed base=0x%llx", unityBase)
+            return
+        }
+        let path = NSHomeDirectory() + "/Documents/unity-header.bin"
+        try? Data(head).write(to: URL(fileURLWithPath: path))
+        UULOG(.info, "[UU-GAME]", "module header saved base=0x%llx path=%@", unityBase, path)
+
+        // 解析 LC_SEGMENT_64，打印每个段的 vmaddr/vmsize/fileoff/filesize。
+        let magic = head.withUnsafeBytes { $0.load(as: UInt32.self) }
+        guard magic == 0xfeedfacf else {
+            UULOG(.warn, "[UU-GAME]", "module header magic=0x%08x not MH_MAGIC_64", magic)
+            return
+        }
+        let ncmds: UInt32 = head.withUnsafeBytes { $0.load(fromByteOffset: 16, as: UInt32.self) }
+        var off = 32
+        for _ in 0..<min(ncmds, 256) {
+            guard off + 8 <= head.count else { break }
+            let cmd: UInt32 = head.withUnsafeBytes { $0.load(fromByteOffset: off, as: UInt32.self) }
+            let size: UInt32 = head.withUnsafeBytes { $0.load(fromByteOffset: off + 4, as: UInt32.self) }
+            guard size >= 8, off + Int(size) <= head.count else { break }
+            if cmd == 0x19 { // LC_SEGMENT_64
+                let name = String(bytes: head[(off + 8)..<(off + 24)], encoding: .utf8)?
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\0")) ?? "?"
+                let vmaddr: UInt64 = head.withUnsafeBytes { $0.load(fromByteOffset: off + 24, as: UInt64.self) }
+                let vmsize: UInt64 = head.withUnsafeBytes { $0.load(fromByteOffset: off + 32, as: UInt64.self) }
+                let fileoff: UInt64 = head.withUnsafeBytes { $0.load(fromByteOffset: off + 40, as: UInt64.self) }
+                let filesize: UInt64 = head.withUnsafeBytes { $0.load(fromByteOffset: off + 48, as: UInt64.self) }
+                UULOG(.info, "[UU-SEG]", "%@ vm=0x%llx+0x%llx file=0x%llx+0x%llx",
+                      name, vmaddr, vmsize, fileoff, filesize)
+            }
+            off += Int(size)
+        }
+    }
+
+    /// 把 global-metadata.dat 从游戏进程的 mmap 区间逐页落到 App 的 Documents。
+    /// 60MB / 4KB ≈ 1.5 万页，会占用 rcQueue 一段时间；只在 UU_DUMP_META=1 时执行。
+    private func dumpMetadataIfRequested(_ bridge: LaraBridge) {
+        guard !dumpedMetadata,
+              ProcessInfo.processInfo.environment["UU_DUMP_META"] == "1",
+              metadataVA != 0, metadataSize > 0 else { return }
+        dumpedMetadata = true
+        let path = NSHomeDirectory() + "/Documents/global-metadata.dat"
+        FileManager.default.createFile(atPath: path, contents: nil)
+        guard let fh = FileHandle(forWritingAtPath: path) else {
+            UULOG(.warn, "[UU-GAME]", "metadata dump open failed path=%@", path)
+            return
+        }
+        let t0 = Date()
+        var off: UInt64 = 0
+        var page = [UInt8](repeating: 0, count: 0x1000)
+        var okPages = 0
+        while off < metadataSize {
+            let va = metadataVA + off
+            let ok: Bool = page.withUnsafeMutableBytes { buf -> Bool in
+                guard let base = buf.baseAddress else { return false }
+                return bridge.copyRemotePage(va, task: task, into: base)
+            }
+            if ok { okPages += 1; fh.write(Data(page)) }
+            else { fh.write(Data(count: 0x1000)) }
+            off += 0x1000
+            if off % (0x1000 * 2048) == 0 {
+                UULOG(.info, "[UU-GAME]", "metadata dump %.1f%% okPages=%d",
+                      Double(off) / Double(metadataSize) * 100.0, okPages)
+            }
+        }
+        fh.closeFile()
+        UULOG(.info, "[UU-GAME]", "metadata dumped path=%@ size=%llu okPages=%d sec=%.1f",
+              path, metadataSize, okPages, Date().timeIntervalSince(t0))
+    }
+
+    /// 真实实体快照。偏移表未校准时返回空数组：绘制层只画 HUD 骨架，
+    /// 不画演示敌人。校准后在这里读 UnityFramework 的实体数组并换算屏幕坐标。
+    func snapshot() -> [AXHUDEntity] {
+        return []
     }
 }
 
@@ -1958,18 +2312,39 @@ enum GameForeground {
         return unsafeBitCast(sym, to: FrontmostFn.self)
     }()
 
-    static func frontmostBundle() -> String? {
-        guard let fn = frontmostFn, let value = fn() else { return nil }
-        return value.takeRetainedValue() as String
+    private static let busyLock = NSLock()
+    private static var busy = false
+
+    /// 带超时的前台查询：函数本身是同步 XPC，SpringBoard 忙的时候会长时间
+    /// 不返回。放到全局队列 + 信号量超时，超时返回 nil，调用方继续跑。
+    static func frontmostBundle(timeout: TimeInterval = 0.8) -> String? {
+        guard let fn = frontmostFn else { return nil }
+        busyLock.lock()
+        if busy { busyLock.unlock(); return nil }
+        busy = true
+        busyLock.unlock()
+        let sem = DispatchSemaphore(value: 0)
+        var result: String?
+        DispatchQueue.global(qos: .utility).async {
+            if let value = fn() {
+                result = value.takeRetainedValue() as String
+            }
+            busyLock.lock()
+            busy = false
+            busyLock.unlock()
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + timeout) == .timedOut { return nil }
+        return result
     }
 
-    /// bundle 优先；没有登记 bundle 时按进程名兜底。
-    static func isTargetFrontmost(bundle: String?, proc: String?) -> Bool {
-        if let fg = frontmostBundle() {
-            guard let bundle, !bundle.isEmpty else { return false }
-            return fg == bundle
-        }
-        guard let proc, !proc.isEmpty, KernelManager.shared.ready else { return false }
-        return KernelManager.shared.laraBridge.findProcessNamed(proc) != 0
+    /// 只认原始前台 bundle。取不到时默认 false —— 不能用「进程存在」兜底，
+    /// 否则用户退回桌面、游戏被挂起但进程还在，绘制会挂到桌面上。
+    static func isTargetFrontmost(raw: String?, bundle: String?, proc: String?) -> Bool {
+        guard let raw, !raw.isEmpty, let bundle, !bundle.isEmpty else { return false }
+        if raw == bundle { return true }
+        // 少数系统版本返回的是 display name / 进程名，按进程名再比一次。
+        if let proc, !proc.isEmpty, raw == proc { return true }
+        return false
     }
 }

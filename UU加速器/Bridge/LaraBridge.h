@@ -41,6 +41,24 @@ NS_ASSUME_NONNULL_BEGIN
 - (uint64_t)ipcPortObjectForTask:(uint64_t)task port:(mach_port_t)port;
 - (uint64_t)kobjectForIpcPort:(uint64_t)port;
 
+/// 跨进程整页读：把目标 task 的一个 4KB 页映射进本进程，拷贝后立即解映射。
+/// 走 vm_map_entry → vm_object 的 pager 映射，不依赖 task port / mach_vm_read。
+/// 只对文件页（__TEXT / __DATA / mmap 文件）有效；匿名堆页返回 NO。
+- (BOOL)copyRemotePage:(uint64_t)address task:(uint64_t)task into:(void *)buffer;
+
+/// 目标 task 的模块基址：遍历 vm_map，读每个 region 首 4KB 的 Mach-O 头，
+/// 用 LC_ID_DYLIB 的 install name 匹配 needle（例如 "UnityFramework"）。
+- (uint64_t)findModuleBaseInTask:(uint64_t)task matching:(NSString *)needle;
+
+/// 目标 task 的虚拟内存区间快照（start/end，按地址升序，最多 4096 条）。
+- (NSArray<NSDictionary<NSString *, NSNumber *> *> *)regionsForTask:(uint64_t)task;
+
+/// 内核 vnode 文件通道：vfs_init 之后可列目录 / 把别的 App 容器里的文件
+/// 通过 vnode 重定向读进本 App 的沙盒（不依赖 sandbox escape）。
+- (BOOL)prepareVFS;
+- (NSArray<NSString *> *)vfsListDir:(NSString *)path;
+- (BOOL)dumpFileViaRedirect:(NSString *)from to:(NSString *)to bytes:(uint64_t *)bytes;
+
 /// 日志转发：block 在 lara 内部线程回调，调用方负责派发到 UULOG。
 - (void)setLogHandler:(void (^ _Nullable)(const char *message))handler;
 - (void)setProgressHandler:(void (^ _Nullable)(double progress))handler;
