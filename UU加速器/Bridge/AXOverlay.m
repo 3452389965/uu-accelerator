@@ -605,6 +605,29 @@ uint64_t _winTapArray;
 - (CGFloat)hudCounterRotation {
     CGRect scr = [self screenBounds];
     BOOL screenLandscape = scr.size.width > scr.size.height;
+
+    // 方向源按可靠性排序（AX 1.6.0 的 synchronizeActiveOrientation 同源）：
+    //   1) UIApplication.statusBarOrientation：SpringBoard 跟随前台 App 的界面朝向，
+    //      AX 用 application:didChangeStatusBarOrientation: 同步的就是它；
+    //   2) keyWindow.windowScene.interfaceOrientation：场景层朝向；
+    //   3) UIDevice.orientation：物理姿态，在 SpringBoard 里经常是 0（不可靠）。
+    // 14:2x 用户反馈「横屏时缺口不朝上」= 只靠 device 兜底时方向猜反 180°。
+    int64_t so = 0;
+    uint64_t appCls = [self clsFor:"UIApplication"];
+    uint64_t app = appCls ? [self msg:appCls sel:"sharedApplication" a0:0 a1:0 a2:0 a3:0] : 0;
+    if (app) {
+        [self callMain:app selector:"statusBarOrientation" values:NULL sizes:NULL count:0
+                    ret:&so retSize:sizeof(so)];
+    }
+    int64_t ifo = 0;
+    if (app) {
+        uint64_t kw = [self msg:app sel:"keyWindow" a0:0 a1:0 a2:0 a3:0];
+        uint64_t scene = kw ? [self msg:kw sel:"windowScene" a0:0 a1:0 a2:0 a3:0] : 0;
+        if (scene) {
+            [self callMain:scene selector:"interfaceOrientation" values:NULL sizes:NULL count:0
+                        ret:&ifo retSize:sizeof(ifo)];
+        }
+    }
     int64_t dev = 0;
     uint64_t clsDev = [self clsFor:"UIDevice"];
     uint64_t curDev = clsDev ? [self msg:clsDev sel:"currentDevice" a0:0 a1:0 a2:0 a3:0] : 0;
@@ -612,20 +635,29 @@ uint64_t _winTapArray;
 
     CGFloat a = 0.0;
     if (screenLandscape) {
-        // 3=landscapeLeft（Home 在右）→ -90°；4=landscapeRight（Home 在左）→ +90°。
-        // 姿态未知（0/5/6）时按 +90° 兜底：横屏下这个方向才是常见握姿。
-        a = (dev == 3) ? -M_PI_2 : M_PI_2;
+        // 20:03 真机实测：interfaceOrientation=3 时内容被转 -90°（图标缺口朝左）
+        // → 自转 +90° 回正。interface 3 与 device 4 是同一个物理姿态。
+        if (so == 3) a = M_PI_2;
+        else if (so == 4) a = -M_PI_2;
+        else if (ifo == 3) a = M_PI_2;
+        else if (ifo == 4) a = -M_PI_2;
+        else a = (dev == 3) ? -M_PI_2 : M_PI_2;
     } else if (dev == 2) {
         a = M_PI;
     }
     static int64_t sLastDev = -1;
+    static int64_t sLastSo = -1;
+    static int64_t sLastIfo = -1;
     static int sLastLand = -1;
     int land = screenLandscape ? 1 : 0;
-    if (dev != sLastDev || land != sLastLand) {
+    if (dev != sLastDev || so != sLastSo || ifo != sLastIfo || land != sLastLand) {
         sLastDev = dev;
+        sLastSo = so;
+        sLastIfo = ifo;
         sLastLand = land;
-        AXBridgeLog(@"[UU-WIN]", @"rotation screen=%.0fx%.0f land=%d device=%lld counter=%.3f",
-                    scr.size.width, scr.size.height, land, dev, a);
+        AXBridgeLog(@"[UU-WIN]",
+                    @"rotation screen=%.0fx%.0f land=%d sb=%lld scene=%lld device=%lld counter=%.3f",
+                    scr.size.width, scr.size.height, land, so, ifo, dev, a);
     }
     return a;
 }
@@ -1513,64 +1545,84 @@ uint64_t _winTapArray;
 }
 
 - (void)pollPan {
-    if (!_panArray || [self countOf:_panArray] == 0) return;
+    if (!_panArray) return;
+    NSInteger n = [self countOf:_panArray];
+    if (n <= 0) return;
 
-    uint64_t g = [self msg:_panArray sel:"lastObject" a0:0 a1:0 a2:0 a3:0];
+    // 必须按入队顺序把整批状态全部消费掉：一次 30ms tick 里可能同时排着
+    // Began + Ended（HID 快速点击）。旧写法只取 lastObject 再 clear，会把
+    // Began 丢掉 → Ended 时 _lastHostPoint 还是上一次触摸的旧坐标，面板
+    // 点击就会落到错误控件上（14:2x 静态复查发现）。
+    // 先整批取到本地再清数组：处理 Ended 时 tapHandler 会展开面板，
+    // applyPanelExpanded 内部会 clear 同一个数组，边遍历边清会越界。
+    if (n > 8) n = 8;
+    uint64_t objs[8] = {0};
+    for (NSInteger i = 0; i < n; i++) {
+        objs[i] = [self msg:_panArray sel:"objectAtIndex:"
+                          a0:(uint64_t)i a1:0 a2:0 a3:0];
+    }
     [self clear:_panArray];
-    if (!g) {
-        return;
-    }
 
-    NSInteger state = (NSInteger)[self msg:g sel:"state" a0:0 a1:0 a2:0 a3:0];
-    // 坐标只在触摸还活着（Began/Changed）时读：Ended 之后再读 locationInView:
-    // 拿到的是视图中心，不是手指位置（14:13 实测）。
-    if (state == 1 || state == 2) {
-        CGPoint loc = [self pointOf:g selector:"locationInView:"];
-        CGRect winF = [self getRect:_win selector:"frame"];
-        CGPoint screen = CGPointMake(loc.x + winF.origin.x, loc.y + winF.origin.y);
-        CGRect hr = [self getRect:g selector:"locationInView:" arg:_host];
-        _lastHostPoint = hr.origin;
+    for (NSInteger i = 0; i < n; i++) {
+        uint64_t g = objs[i];
+        if (!g) continue;
 
-        if (state == 1) { // Began
-            _dragging = YES;
+        NSInteger state = (NSInteger)[self msg:g sel:"state" a0:0 a1:0 a2:0 a3:0];
+        // 坐标只在触摸还活着（Began/Changed）时读：Ended 之后再读 locationInView:
+        // 拿到的是视图中心，不是手指位置（14:13 实测）。
+        if (state == 1 || state == 2) {
+            CGPoint loc = [self pointOf:g selector:"locationInView:"];
+            CGRect winF = [self getRect:_win selector:"frame"];
+            CGPoint screen = CGPointMake(loc.x + winF.origin.x, loc.y + winF.origin.y);
+            CGRect hr = [self getRect:g selector:"locationInView:" arg:_host];
+            _lastHostPoint = hr.origin;
+
+            if (state == 1) { // Began
+                _dragging = YES;
+                _lastScreen = screen;
+                _dragDistance = 0;
+                AXBridgeLog(@"[UU-PANEL]", @"press began screen=(%.1f,%.1f) host=(%.1f,%.1f)",
+                            screen.x, screen.y, hr.origin.x, hr.origin.y);
+                continue;
+            }
+
+            // Changed
+            CGFloat dx = screen.x - _lastScreen.x;
+            CGFloat dy = screen.y - _lastScreen.y;
             _lastScreen = screen;
+            _dragDistance += hypot(dx, dy);
+
+            // 小于 5pt 视为抖动，不移动窗口；展开态不拖球。
+            if (!_panelExpanded && _dragDistance > 5.0) {
+                CGPoint next = [self clamp:CGPointMake(_center.x + dx, _center.y + dy)];
+                _center = next;
+                [self setRect:CGRectMake(next.x - kAXHUDBubbleSide / 2.0,
+                                         next.y - kAXHUDBubbleSide / 2.0,
+                                         kAXHUDBubbleSide, kAXHUDBubbleSide)
+                           on:_win selector:"setFrame:"];
+                [self setPoint:CGPointMake(kAXHUDBubbleSide / 2.0, kAXHUDBubbleSide / 2.0)
+                            on:_ball selector:"setCenter:"];
+                [self applyDrawGeometry];
+            }
+            continue;
+        }
+
+        if (state == 3 || state == 4) { // Ended / Cancelled
+            BOOL isTap = (state == 3 && _dragDistance < 8.0);
+            _dragging = NO;
             _dragDistance = 0;
-            AXBridgeLog(@"[UU-PANEL]", @"press began screen=(%.1f,%.1f) host=(%.1f,%.1f)",
-                        screen.x, screen.y, hr.origin.x, hr.origin.y);
-            return;
-        }
-
-        // Changed
-        CGFloat dx = screen.x - _lastScreen.x;
-        CGFloat dy = screen.y - _lastScreen.y;
-        _lastScreen = screen;
-        _dragDistance += hypot(dx, dy);
-
-        // 小于 5pt 视为抖动，不移动窗口；展开态不拖球。
-        if (!_panelExpanded && _dragDistance > 5.0) {
-            CGPoint next = [self clamp:CGPointMake(_center.x + dx, _center.y + dy)];
-            _center = next;
-            [self setRect:CGRectMake(next.x - kAXHUDBubbleSide / 2.0,
-                                     next.y - kAXHUDBubbleSide / 2.0,
-                                     kAXHUDBubbleSide, kAXHUDBubbleSide)
-                       on:_win selector:"setFrame:"];
-            [self setPoint:CGPointMake(kAXHUDBubbleSide / 2.0, kAXHUDBubbleSide / 2.0)
-                        on:_ball selector:"setCenter:"];
-            [self applyDrawGeometry];
-        }
-        return;
-    }
-
-    if (state == 3 || state == 4) { // Ended / Cancelled
-        BOOL isTap = (state == 3 && _dragDistance < 8.0);
-        _dragging = NO;
-        _dragDistance = 0;
-        if (!isTap) return;
-        if (_panelExpanded) {
-            _pendingTap = _lastHostPoint;
-            _hasPendingTap = YES;
-        } else if (CFAbsoluteTimeGetCurrent() >= _tapSuppressUntil) {
-            if (self.tapHandler) self.tapHandler();
+            if (!isTap) continue;
+            double now = CFAbsoluteTimeGetCurrent();
+            if (_panelExpanded) {
+                // 刚展开面板的那一次抬手不能算面板点击：Began 发生在收起态，
+                // 坐标是球的位置，派发下去会误触/误关。
+                if (now < _tapSuppressUntil) continue;
+                _pendingTap = _lastHostPoint;
+                _hasPendingTap = YES;
+            } else if (now >= _tapSuppressUntil) {
+                _tapSuppressUntil = now + 0.45;
+                if (self.tapHandler) self.tapHandler();
+            }
         }
     }
 }
