@@ -57,7 +57,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// 通过 vnode 重定向读进本 App 的沙盒（不依赖 sandbox escape）。
 - (BOOL)prepareVFS;
 - (NSArray<NSString *> *)vfsListDir:(NSString *)path;
-- (BOOL)dumpFileViaRedirect:(NSString *)from to:(NSString *)to bytes:(uint64_t *)bytes;
+- (BOOL)dumpFileViaRedirect:(NSString *)from to:(NSString *)to bytes:(uint64_t *)bytes
+    NS_SWIFT_NAME(dumpFile(viaRedirect:to:bytes:));
 
 /// 任务端口（实验）：把本进程一个 receive right 的 ip_kobject 指向目标 task，
 /// 用 mach_vm_read_overwrite 读匿名堆页（vmmapremotepage 只对文件页有效）。
