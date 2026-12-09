@@ -2176,7 +2176,7 @@ final class GameLink {
         for (from, to) in jobs {
             var bytes: UInt64 = 0
             let t0 = Date()
-            let ok = bridge.dumpFileViaRedirect(from, to: to, bytes: &bytes)
+            let ok = bridge.dumpFile(viaRedirect: from, to: to, bytes: &bytes)
             UULOG(.info, "[UU-GAME]", "vfs dump %@ ok=%d bytes=%llu sec=%.1f",
                   (from as NSString).lastPathComponent, ok ? 1 : 0, bytes,
                   Date().timeIntervalSince(t0))
