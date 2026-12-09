@@ -522,7 +522,10 @@ final class OverlayController {
                              skillX: panel.values["技能位置 X"] ?? 246,
                              skillY: panel.values["技能位置 Y"] ?? 36,
                              kill: panel.killPoint)
-        guard let png = renderer.png() else {
+        // 1x 编码：2x 整屏 PNG 要 59KB、编码 + RemoteCall 往返约 4s，
+        // 而 App 在 success 后 ~1.5s 就进后台，来不及推完（10:34 实测）。
+        // 1x 后 PNG 约 15KB，整条链路压到 1s 内，前台窗口内能落图。
+        guard let png = renderer.png(scale: 1.0) else {
             overlay.setDrawVisible(false)
             return
         }
