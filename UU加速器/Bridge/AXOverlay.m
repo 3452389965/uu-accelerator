@@ -805,7 +805,11 @@ static const uint64_t  kAXIconScratch = 0x3500;
         RemoteArbCallWithTimeout(100, _rc, memset, sDrawMem, 0, sDrawCap);
         AXBridgeLog(@"[UU-DRAW]", @"draw texture mem=0x%llx cap=%llu", sDrawMem, sDrawCap);
     }
-    if (png.length > sDrawCap) return NO;
+    if (png.length > sDrawCap) {
+        AXBridgeLog(@"[UU-DRAW]", @"texture oversize len=%lu cap=%llu",
+                    (unsigned long)png.length, sDrawCap);
+        return NO;
+    }
     if (![_rc remote_write:sDrawMem from:png.bytes size:png.length]) {
         AXBridgeLog(@"[UU-DRAW]", @"draw texture write failed len=%lu", (unsigned long)png.length);
         return NO;
@@ -824,7 +828,11 @@ static const uint64_t  kAXIconScratch = 0x3500;
     CGRect frame = CGRectMake(0, 0, size.width, size.height);
     if (!_drawIV) {
         _drawIV = [self allocInit:"UIImageView"];
-        if (!_drawIV) return NO;
+        if (!_drawIV) {
+            AXBridgeLog(@"[UU-DRAW]", @"texture iv alloc failed (rc=%p canvas=0x%llx)",
+                        _rc, _canvas);
+            return NO;
+        }
         [self msg:_drawIV sel:"retain" a0:0 a1:0 a2:0 a3:0];
         [self setRect:frame on:_drawIV selector:"setFrame:"];
         [self setBool:NO on:_drawIV selector:"setUserInteractionEnabled:"];
@@ -854,6 +862,20 @@ static const uint64_t  kAXIconScratch = 0x3500;
         AXBridgeLog(@"[UU-WIN]", @"idleTimer skip: rc nil");
         return NO;
     }
+    // 首选 SBIdleTimerGlobalCoordinator：SpringBoard 真正的 idle timer 聚合器。
+    // UIApplication 的 idleTimerDisabled 在 SpringBoard 进程里会被策略层覆盖，
+    // 04:01 / 10:34 两次都返回成功但屏幕仍按 30s 熄灭。
+    uint64_t coordCls = [self clsFor:"SBIdleTimerGlobalCoordinator"];
+    if (coordCls) {
+        uint64_t coord = [self msg:coordCls sel:"sharedInstance" a0:0 a1:0 a2:0 a3:0];
+        if (coord) {
+            [self setBool:disabled on:coord selector:"setIdleTimerDisabled:"];
+            AXBridgeLog(@"[UU-WIN]", @"idleTimer coordinator disabled=%d obj=0x%llx",
+                        disabled ? 1 : 0, coord);
+            return YES;
+        }
+    }
+    // 回退：UIApplication（旧路径，保留兜底）
     uint64_t app = [self msg:[self clsFor:"UIApplication"] sel:"sharedApplication"
                           a0:0 a1:0 a2:0 a3:0];
     if (!app) {
