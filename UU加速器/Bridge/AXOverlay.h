@@ -66,6 +66,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 绘制总开关：bits==0 时收起，不销毁 view。
 - (void)setDrawVisible:(BOOL)visible;
 
+/// 在 SpringBoard 里 kill 目标进程（同 uid，才有权限）。
+/// App 侧 kill 别的 App 是 EPERM，必须走这条。
+- (BOOL)remoteKillPid:(int32_t)pid;
+
 /// SpringBoard 侧关自动熄屏：App 退后台后仍保持屏幕常亮。
 /// App 自己的 isIdleTimerDisabled 只在 didBecomeActive 生效，进后台即失效，
 /// 30s 后整机熄屏 → dvt screenshot 全黑、球与绘制看不见（真机 04:01 复现）。

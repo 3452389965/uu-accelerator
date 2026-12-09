@@ -54,6 +54,7 @@ final class OverlayController {
     private var _drawPushedBits: UInt32 = .max
     private var _lastToggleAt: TimeInterval = 0
     private var _panelDemoScheduled = false
+    private var _respringRecoveries = 0
 
     private init() {
         rcQueue.setSpecific(key: rcQueueKey, value: 1)
@@ -294,12 +295,97 @@ final class OverlayController {
         _heartbeatTick += 1
         sendLease(id: 0)
 
+        // 宿主存活检查：RemoteCall 绑定的是 SpringBoard 的 pid，SpringBoard 一旦
+        // respring（早期是 insertSubview 走 trojan 线程把它打崩），后面所有远程
+        // 调用都会返回 0，球/面板/绘制全部静默消失，只剩 App 在后台空转。
+        // 1s 一次内核遍历比对 pid，失联就重新 locate + 重装野生窗。
+        if !SBHost.shared.hostStillAlive() {
+            recoverAfterRespring()
+            return
+        }
+
         // SpringBoard 重启后内存态会丢：每 5 拍兜底重发一次（pollTick 另有一路）。
         syncDraw(force: _heartbeatTick % 5 == 0)
 
         // 看门狗不再走 SpringBoard 主 runloop（那条路要 NSInvocation + 主线程派发，
         // 在锁屏/转场时会拖死整条通道）。存活信号改由 lease 端口下发，
         // 窗口自愈由下一次 install 的 cleanupStaleWindows 兜底。
+    }
+
+    /// SpringBoard respring 后的自愈：旧 RemoteCall 的目标进程已经没了，
+    /// 不能调 destroyRemoteCall（会等满超时），直接丢弃对象；重新定位宿主后
+    /// 走一次完整 install。最多重试 5 次，避免和崩溃循环对打。
+    private func recoverAfterRespring() {
+        overlayLock.lock()
+        let attempts = _respringRecoveries
+        let stale = _overlay
+        _overlay = nil
+        _state = .hostDead
+        overlayLock.unlock()
+        _ = stale
+
+        guard attempts < 5 else { return }
+
+        overlayLock.lock()
+        _respringRecoveries = attempts + 1
+        overlayLock.unlock()
+
+        UULOG(.warn, "[UU-WIN]", "SpringBoard respring detected pid=%d attempt=%d, rebind",
+              SBHost.shared.pid, attempts + 1)
+        stopTimers()
+        guard SBHost.shared.locateHost(named: "SpringBoard") == nil else {
+            UULOG(.error, "[UU-WIN]", "respring rebind: locate failed")
+            startTimers()
+            return
+        }
+        if let err = installOnRC() {
+            UULOG(.error, "[UU-WIN]", "respring rebind failed code=%d detail=%@",
+                  err.code, err.localizedDescription)
+            startTimers()
+        }
+    }
+
+    /// 退出目标 App：沙盒里 kill(2) 是 EPERM，交给 SpringBoard 侧执行。
+    /// 从 rcQueue 内部（菜单回调）调用时不能 sync 回自己，走 inline 分支。
+    func killProcess(named name: String) -> Bool {
+        if onRCQueue {
+            return killProcessOnRC(named: name)
+        }
+        return rcQueue.sync { self.killProcessOnRC(named: name) }
+    }
+
+    /// 退出 App 前的收尾：停掉全部定时器，确保没有远程调用还在飞。
+    /// 故意不调 destroyRemoteCall —— 那一步会去恢复 SpringBoard 的 exception port，
+    /// 在 App 即将被 SIGKILL 的时刻做只会把宿主拖进半死状态。
+    func shutdownBeforeExit() {
+        if onRCQueue {
+            stopTimers()
+        } else {
+            rcQueue.sync { self.stopTimers() }
+        }
+        UULOG(.info, "[UU-APP]", "overlay timers stopped before exit")
+    }
+
+    private func killProcessOnRC(named name: String) -> Bool {
+        guard KernelManager.shared.ready, !name.isEmpty else { return false }
+        let bridge = KernelManager.shared.laraBridge
+        let proc = bridge.findProcessNamed(name)
+        guard proc != 0 else {
+            UULOG(.warn, "[UU-KILL]", "proc not found name=%@", name)
+            return false
+        }
+        let pid = Int32(bridge.pid(forProcess: proc))
+        guard pid > 0 else { return false }
+        overlayLock.lock()
+        let overlay = _overlay
+        overlayLock.unlock()
+        guard let overlay else {
+            UULOG(.warn, "[UU-KILL]", "no overlay channel for pid=%d", pid)
+            return false
+        }
+        let ok = overlay.remoteKillPid(pid)
+        UULOG(.info, "[UU-KILL]", "kill name=%@ pid=%d ok=%d", name, pid, ok ? 1 : 0)
+        return ok
     }
 
     private func pollTick() {

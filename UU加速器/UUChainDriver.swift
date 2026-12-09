@@ -114,27 +114,21 @@ final class UUChainDriver: ExecutionChainDriving {
         case 2:
             UULOG(.info, "[UU-MENU]", "capture toggle requested")
         case 3:
-            // 退出自身：AX 模式下 RemoteCall 的 exception port 还挂在 App 进程上，
-            // 直接 kill 自己会让 SpringBoard 在 CoverSheet 转场里等不到 reply → 锁屏
-            // （这正是用户报的第 1 条）。只有 SpringBoard 自治模式才允许杀自身。
-            if springBoardInjected {
-                ProcessTerminator.terminateSelfAfterReturn()
-            } else {
-                UULOG(.warn, "[UU-MENU]",
-                      "quit self skipped: AX stack holds SB exception ports (would lock screen); needs autonomous HUD")
-            }
+            // 退出自身：窗口在 SpringBoard 里，App 退出不会带走球；先停定时器
+            // 让远程调用停下来，再自杀，避免 trojan 线程等一个已死的 reply。
+            UULOG(.info, "[UU-MENU]", "quit self: stop timers then exit")
+            OverlayController.shared.shutdownBeforeExit()
+            ProcessTerminator.terminateSelfAfterReturn()
         case 4:
             let name = currentGameProcName ?? ""
             guard !name.isEmpty else {
                 UULOG(.warn, "[UU-MENU]", "quit game: no target proc")
                 return
             }
-            // App 受沙盒限制，kill 别的 App 基本是 EPERM；真正生效的是
-            // HUDSpringBoard 在 SpringBoard 里发起的 kill（自治模式）。
-            let ok = ProcessTerminator.terminateProcess(named: name)
-            if !ok && !springBoardInjected {
-                UULOG(.warn, "[UU-MENU]",
-                      "quit game failed (sandbox EPERM); requires autonomous HUD")
+            // App 沙盒 kill 别的 App 是 EPERM；改由 SpringBoard 侧调 kill(2)。
+            let ok = OverlayController.shared.killProcess(named: name)
+            if !ok {
+                UULOG(.warn, "[UU-MENU]", "quit game failed name=%@", name)
             }
         case 5:
             OverlayController.shared.collapsePanelOnly()

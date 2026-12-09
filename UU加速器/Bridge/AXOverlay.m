@@ -374,10 +374,17 @@ static const uint64_t  kAXIconScratch = 0x3500;
     [self callMain:obj selector:name values:NULL sizes:NULL count:0 ret:NULL retSize:0];
 }
 
-- (void)main1:(uint64_t)obj sel:(const char *)name a0:(uint64_t)a0 {
+- (BOOL)main1:(uint64_t)obj sel:(const char *)name a0:(uint64_t)a0 {
     const void *vals[1] = { &a0 };
     size_t sizes[1] = { sizeof(a0) };
-    [self callMain:obj selector:name values:vals sizes:sizes count:1 ret:NULL retSize:0];
+    return [self callMain:obj selector:name values:vals sizes:sizes count:1 ret:NULL retSize:0];
+}
+
+/// 两个整字参数（insertSubview:atIndex: 这类）。与 main1: 一样必须走主线程。
+- (BOOL)main2:(uint64_t)obj sel:(const char *)name a0:(uint64_t)a0 a1:(uint64_t)a1 {
+    const void *vals[2] = { &a0, &a1 };
+    size_t sizes[2] = { sizeof(a0), sizeof(a1) };
+    return [self callMain:obj selector:name values:vals sizes:sizes count:2 ret:NULL retSize:0];
 }
 
 - (void)main4:(uint64_t)obj sel:(const char *)name
@@ -839,11 +846,23 @@ static const uint64_t  kAXIconScratch = 0x3500;
         [self setBool:NO on:_drawIV selector:"setOpaque:"];
         [self setInteger:UIViewContentModeScaleToFill on:_drawIV selector:"setContentMode:"];
         // 压到最底层：球、面板都在它上面。
-        [self msg:_canvas sel:"insertSubview:atIndex:" a0:_drawIV a1:0 a2:0 a3:0];
+        // 必须走主线程（main2:）。12:01 实测：这一句在 trojan 线程上执行，
+        // 2ms 后 SpringBoard 就 SIGABRT respring（pid 987→1090），紧接着的
+        // setImage: 再也拿不到 methodSignature，设备停在锁屏。UIKit 的视图树
+        // 变更只能在 SpringBoard 主线程做，与 addSubview: 同一条规矩。
+        if (![self main2:_canvas sel:"insertSubview:atIndex:" a0:_drawIV a1:0]) {
+            AXBridgeLog(@"[UU-DRAW]", @"draw texture insertSubview failed canvas=0x%llx iv=0x%llx",
+                        _canvas, _drawIV);
+            return NO;
+        }
     } else {
         [self setRect:frame on:_drawIV selector:"setFrame:"];
     }
-    [self main1:_drawIV sel:"setImage:" a0:image];
+    if (![self main1:_drawIV sel:"setImage:" a0:image]) {
+        AXBridgeLog(@"[UU-DRAW]", @"draw texture setImage failed len=%lu iv=0x%llx",
+                    (unsigned long)png.length, _drawIV);
+        return NO;
+    }
     AXBridgeLog(@"[UU-DRAW]", @"draw texture len=%lu iv=0x%llx %.0fx%.0f",
                 (unsigned long)png.length, _drawIV, size.width, size.height);
     return YES;
@@ -853,6 +872,20 @@ static const uint64_t  kAXIconScratch = 0x3500;
     if (!_drawIV) return;
     [self setBool:!visible on:_drawIV selector:"setHidden:"];
     AXBridgeLog(@"[UU-DRAW]", @"draw visible=%d iv=0x%llx", visible ? 1 : 0, _drawIV);
+}
+
+/// 在 SpringBoard 里 kill 目标进程。
+/// App 自己受沙盒限制，kill 别的 App 一律 EPERM；SpringBoard 与目标同 uid（mobile），
+/// 由它调 kill(2) 才有权限。用于菜单的「退出游戏 / 退出后台 App」。
+- (BOOL)remoteKillPid:(int32_t)pid {
+    if (!_rc || pid <= 0) {
+        AXBridgeLog(@"[UU-KILL]", @"remote kill skip rc=%p pid=%d", _rc, pid);
+        return NO;
+    }
+    int32_t r = (int32_t)RemoteArbCallWithTimeout(2, _rc, kill, (uint64_t)pid, (uint64_t)SIGKILL);
+    AXBridgeLog(@"[UU-KILL]", @"remote kill pid=%d rc=%d timeout=%d",
+                pid, r, _rc.lastCallTimedOut);
+    return r == 0;
 }
 
 /// SpringBoard 侧关自动熄屏。App 退后台后自身 isIdleTimerDisabled 失效，
