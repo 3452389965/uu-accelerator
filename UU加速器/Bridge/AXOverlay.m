@@ -603,6 +603,14 @@ uint64_t _winTapArray;
 ///   = UIDeviceOrientationLandscapeRight(4) → 内容被转 -90° → 自转 +90°。
 /// 故 device 4 → +π/2，device 3 → -π/2。
 - (CGFloat)hudCounterRotation {
+    // 调试口：UU_HUD_ROT=0|90|-90|180 直接钉死自转角。
+    // 真机上方向源打架时用它一次定位（不用为每个角度重新打包）。
+    const char *rotOverride = getenv("UU_HUD_ROT");
+    if (rotOverride && rotOverride[0]) {
+        int deg = atoi(rotOverride);
+        return (CGFloat)deg * M_PI / 180.0;
+    }
+
     CGRect scr = [self screenBounds];
     BOOL screenLandscape = scr.size.width > scr.size.height;
 
