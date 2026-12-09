@@ -969,13 +969,14 @@ uint64_t _winTapArray;
     return YES;
 }
 
-/// 窗口级 tap 兜底：返回 host 设计坐标（557x360）。点在面板外时返回的坐标
-/// 会落在 0..557/0..360 之外，调用方据此区分「面板点击」与「点空白收起」。
-- (BOOL)takeWinTapPoint:(CGPoint *)out {
-    if (!_winTapArray || !_host) return NO;
-    if ([self countOf:_winTapArray] == 0) return NO;
-    uint64_t g = [self msg:_winTapArray sel:"objectAtIndex:" a0:0 a1:0 a2:0 a3:0];
-    [self clear:_winTapArray];
+/// 窗口 tap 兜底：复用 _tapArray 里的手势对象，返回 host 设计坐标（557x360）。
+/// 点在面板外时坐标会落在 0..557/0..360 之外，调用方据此区分面板点击与收起。
+/// 单独再挂一个 tap 会顶掉 _tap（13:52 实测），所以只能复用同一个手势。
+- (BOOL)takeWindowTapPoint:(CGPoint *)out {
+    if (!_tapArray || !_host) return NO;
+    if ([self countOf:_tapArray] == 0) return NO;
+    uint64_t g = [self msg:_tapArray sel:"objectAtIndex:" a0:0 a1:0 a2:0 a3:0];
+    [self clear:_tapArray];
     if (!g) return NO;
     CGRect r = [self getRect:g selector:"locationInView:" arg:_host];
     AXBridgeLog(@"[UU-PANEL]", @"win tap host=(%.1f,%.1f)", r.origin.x, r.origin.y);
@@ -1256,14 +1257,9 @@ uint64_t _winTapArray;
         [self main1:_win sel:"addGestureRecognizer:" a0:_tap];
     }
 
-    // 窗口级第二路 tap：只记录手势对象，poll 里读 locationInView:_host。
-    // 面板 _host 上的 tap 在真机上收不到（13:34 实测：dim 能收、host 收不到），
-    // 这里用窗口这层兜底，面板命中全部在 App 侧按坐标判。
-    _winTapArray = [self newArray];
-    _winTap = [self newGesture:"UITapGestureRecognizer" target:_winTapArray];
-    if (_winTap) {
-        [self main1:_win sel:"addGestureRecognizer:" a0:_winTap];
-    }
+    // 注意：不要再给 _win 挂第二个 tap。13:52 实测：同一次触摸只有一个 tap
+    // 能进 action，后挂的那个会把 _tap 顶掉，球点击直接失效。
+    // 面板坐标复用 _tapArray 里的手势对象读 locationInView:_host。
 
     // 只用 setHidden:NO，不用 makeKeyAndVisible（AX 红线）。
     [self setBool:NO on:_win selector:"setHidden:"];
@@ -1496,7 +1492,7 @@ uint64_t _winTapArray;
         }
         // 兜底：host 自己的 tap 在真机上收不到（dim 能收），走窗口这层。
         // 坐标已是 host 设计坐标（557x360），落在框内 = 面板点击，否则收起。
-        if ([self takeWinTapPoint:&pt]) {
+        if ([self takeWindowTapPoint:&pt]) {
             if (pt.x >= 0 && pt.y >= 0 && pt.x <= 557.0 && pt.y <= 360.0) {
                 if (self.panelPointHandler) self.panelPointHandler(pt);
             } else {
