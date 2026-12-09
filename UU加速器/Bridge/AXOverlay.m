@@ -28,6 +28,8 @@
 #import <math.h>
 #import <string.h>
 #import <sys/sysctl.h>
+#import <signal.h>
+#import <unistd.h>
 
 int UUKillProcessNamed(const char *name) {
     if (!name || name[0] == '\0') return -1;
@@ -133,6 +135,7 @@ static const uint64_t  kAXIconScratch = 0x3500;
     CGPoint  _center;
     CGPoint  _lastScreen;
     CGFloat  _hudRotation;    // 场景→屏幕的反向自转角（横屏 = ±π/2）
+    CGSize   _drawSize;       // 当前绘制贴图的点尺寸（横竖屏切换后重算）
     CGFloat  _dragDistance;
     BOOL     _dragging;
     BOOL     _captured;
@@ -705,6 +708,10 @@ static const uint64_t  kAXIconScratch = 0x3500;
     return r;
 }
 
+- (CGSize)remoteScreenSize {
+    return [self screenBounds].size;
+}
+
 - (void)beginCATransaction {
     // CATransaction 的 begin/commit 会建事务对象，不能在 trojan 线程直接调。
     uint64_t cls = [self clsFor:"CATransaction"];
@@ -834,7 +841,12 @@ static const uint64_t  kAXIconScratch = 0x3500;
     }
     [self msg:image sel:"retain" a0:0 a1:0 a2:0 a3:0];
 
-    CGRect frame = CGRectMake(0, 0, size.width, size.height);
+    // 朝向：横屏游戏时 SpringBoard 的窗口仍是竖屏场景，贴图必须按当前界面
+    // 朝向自转，否则 852x393 的横屏内容会被塞进 393x852 的竖屏窗口，
+    // 小地图跑到左下角（12:28 真机截图）。
+    _hudRotation = [self hudCounterRotation];
+    _drawSize = size;
+
     if (!_drawIV) {
         _drawIV = [self allocInit:"UIImageView"];
         if (!_drawIV) {
@@ -843,7 +855,7 @@ static const uint64_t  kAXIconScratch = 0x3500;
             return NO;
         }
         [self msg:_drawIV sel:"retain" a0:0 a1:0 a2:0 a3:0];
-        [self setRect:frame on:_drawIV selector:"setFrame:"];
+        [self applyDrawGeometry];
         [self setBool:NO on:_drawIV selector:"setUserInteractionEnabled:"];
         [self setBool:NO on:_drawIV selector:"setOpaque:"];
         [self setInteger:UIViewContentModeScaleToFill on:_drawIV selector:"setContentMode:"];
@@ -858,7 +870,7 @@ static const uint64_t  kAXIconScratch = 0x3500;
             return NO;
         }
     } else {
-        [self setRect:frame on:_drawIV selector:"setFrame:"];
+        [self applyDrawGeometry];
     }
     if (![self main1:_drawIV sel:"setImage:" a0:image]) {
         AXBridgeLog(@"[UU-DRAW]", @"draw texture setImage failed len=%lu iv=0x%llx",
@@ -874,6 +886,23 @@ static const uint64_t  kAXIconScratch = 0x3500;
     if (!_drawIV) return;
     [self setBool:!visible on:_drawIV selector:"setHidden:"];
     AXBridgeLog(@"[UU-DRAW]", @"draw visible=%d iv=0x%llx", visible ? 1 : 0, _drawIV);
+}
+
+/// 绘制层几何：bounds 用贴图尺寸（横屏 852x393），center 用窗口 bounds 中心，
+/// 再按 _hudRotation 自转。不能用 setFrame: —— 它同时改 bounds 和 center，
+/// 横屏下会把贴图拉成竖屏尺寸，小地图落到屏幕左下角。
+- (void)applyDrawGeometry {
+    if (!_drawIV) return;
+    CGRect winB = [self getRect:_win selector:"bounds"];
+    CGFloat w = winB.size.width  > 1 ? winB.size.width  : _screenBounds.size.width;
+    CGFloat h = winB.size.height > 1 ? winB.size.height : _screenBounds.size.height;
+    if (w < 1 || h < 1) return;
+    [self setRect:CGRectMake(0, 0, _drawSize.width, _drawSize.height)
+               on:_drawIV selector:"setBounds:"];
+    [self setPoint:CGPointMake(CGRectGetMidX(winB), CGRectGetMidY(winB))
+                on:_drawIV selector:"setCenter:"];
+    [self setAffine:CGAffineTransformMakeRotation(_hudRotation)
+                 on:_drawIV selector:"setTransform:"];
 }
 
 /// 在 SpringBoard 里 kill 目标进程。
@@ -1399,6 +1428,19 @@ static const uint64_t  kAXIconScratch = 0x3500;
         [self refreshCaptureState];
     }
     if (_captured) return;
+
+    // 朝向跟踪：横屏游戏起来后 UIScreen.bounds 变 852x393，球与绘制层要回正。
+    // 每 30 tick（≈0.9s）算一次，避免每帧都走两次远程调用。
+    if ((_pollTick % 30) == 0) {
+        CGFloat rot = [self hudCounterRotation];
+        if (fabs(rot - _hudRotation) > 0.01) {
+            _hudRotation = rot;
+            [self setAffine:CGAffineTransformMakeRotation(rot)
+                         on:_ball selector:"setTransform:"];
+            [self applyDrawGeometry];
+            AXBridgeLog(@"[UU-WIN]", @"rotation applied %.2f", rot);
+        }
+    }
 
     if (_panelExpanded) {
         // 菜单动作优先于 dim 收起：热区视图在 host 内，dim tap 不会收到菜单点击；

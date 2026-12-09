@@ -43,6 +43,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// P3 通道探针：读 SpringBoard 地址空间。仅用于安装后的双向通道校验。
 - (uint64_t)remoteRead64:(uint64_t)address;
 
+/// SpringBoard 侧当前看到的屏幕点尺寸。跟着前台 App 的界面朝向走：
+/// 横屏游戏在前台时返回 852x393，App 自己在后台读 UIScreen 不会更新。
+- (CGSize)remoteScreenSize;
+
 /// AX L3：建野生 UIWindow。bubbleCenter 为屏幕坐标，level 传 10000010.0。
 /// 内部先按 tag 清理上一实例遗留窗口，再建 canvas/dim/host 与 60pt 球。
 - (BOOL)installWithBubbleCenter:(CGPoint)bubbleCenter level:(double)level;

@@ -590,7 +590,12 @@ final class OverlayController {
 
         let panel = UUControlPanel.shared
         let bits = panel.drawBits() & ~(UInt32(1) << 31)
-        let size = UIScreen.main.bounds.size
+        // 尺寸必须取 SpringBoard 侧：App 在后台读 UIScreen.main 永远是竖屏
+        // 393x852，横屏游戏在前台时只有宿主能看到 852x393（12:28 实测：
+        // 用 App 侧尺寸绘制，小地图落到屏幕左下角）。
+        let hostSize = overlay.remoteScreenSize
+        let size = (hostSize.width > 1 && hostSize.height > 1)
+            ? hostSize : UIScreen.main.bounds.size
         guard bits != 0, size.width > 1 else {
             overlay.setDrawVisible(false)
             return
