@@ -793,9 +793,11 @@ static const uint64_t  kAXIconScratch = 0x3500;
 /// 绘制层贴图：与面板同一套「远程写页 → NSData → UIImage → UIImageView」，
 /// 但用独立的 1MB 匿名页，避免和面板贴图互相覆盖；视图插到 _canvas 最底层。
 - (BOOL)updateDrawTexture:(NSData *)png size:(CGSize)size {
-    if (!_rc || !_canvas || png.length == 0) {
-        AXBridgeLog(@"[UU-DRAW]", @"texture skip rc=%p canvas=0x%llx len=%lu",
-                    _rc, _canvas, (unsigned long)png.length);
+    // 绘制层挂在 _win 上，不挂 _canvas：_canvas 是面板容器，收起面板时会被
+    // setHidden:YES，绘制层跟着一起消失（球还在、绘制全没了）。
+    if (!_rc || !_win || png.length == 0) {
+        AXBridgeLog(@"[UU-DRAW]", @"texture skip rc=%p win=0x%llx len=%lu",
+                    _rc, _win, (unsigned long)png.length);
         return NO;
     }
     static uint64_t sDrawMem = 0;
@@ -845,14 +847,14 @@ static const uint64_t  kAXIconScratch = 0x3500;
         [self setBool:NO on:_drawIV selector:"setUserInteractionEnabled:"];
         [self setBool:NO on:_drawIV selector:"setOpaque:"];
         [self setInteger:UIViewContentModeScaleToFill on:_drawIV selector:"setContentMode:"];
-        // 压到最底层：球、面板都在它上面。
+        // 压到最底层：球、面板都在它上面。_win 是常驻窗口，_canvas 收起时隐藏。
         // 必须走主线程（main2:）。12:01 实测：这一句在 trojan 线程上执行，
         // 2ms 后 SpringBoard 就 SIGABRT respring（pid 987→1090），紧接着的
         // setImage: 再也拿不到 methodSignature，设备停在锁屏。UIKit 的视图树
         // 变更只能在 SpringBoard 主线程做，与 addSubview: 同一条规矩。
-        if (![self main2:_canvas sel:"insertSubview:atIndex:" a0:_drawIV a1:0]) {
-            AXBridgeLog(@"[UU-DRAW]", @"draw texture insertSubview failed canvas=0x%llx iv=0x%llx",
-                        _canvas, _drawIV);
+        if (![self main2:_win sel:"insertSubview:atIndex:" a0:_drawIV a1:0]) {
+            AXBridgeLog(@"[UU-DRAW]", @"draw texture insertSubview failed win=0x%llx iv=0x%llx",
+                        _win, _drawIV);
             return NO;
         }
     } else {
