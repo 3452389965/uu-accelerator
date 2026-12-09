@@ -434,6 +434,13 @@ final class OverlayController {
                     case .exit:
                         UULOG(.info, "[UU-PANEL]", "exit hud tapped")
                         self.collapsePanelInline()
+                    case .quitGame:
+                        UULOG(.info, "[UU-PANEL]", "quit game tapped")
+                        self.collapsePanelInline()
+                        UUChainDriver.shared.handlePanelAction(4)
+                    case .quitSelf:
+                        UULOG(.info, "[UU-PANEL]", "quit self tapped")
+                        UUChainDriver.shared.handlePanelAction(3)
                     default:
                         self.pushPanelTexture(ov)
                     }
@@ -847,6 +854,8 @@ final class UUControlPanel {
         case pickPoint
         case capture
         case exit
+        case quitGame
+        case quitSelf
         case none
     }
 
@@ -1101,7 +1110,7 @@ final class UUControlPanel {
         case .capture:
             captureOff.toggle()
             UULOG(.info, "[UU-PANEL]", "capture off=%d", captureOff ? 1 : 0)
-        case .exit, .none:
+        case .exit, .quitGame, .quitSelf, .none:
             return h
         }
         return h
@@ -1144,6 +1153,11 @@ final class UUControlPanel {
                     return .slider(name, max(0, min(1, (p.x - 144) / 340)))
                 }
             }
+        case .about:
+            // 退出动作挂在版本页下方：AX 1.5.3 把「退出HUD」放在工具区，
+            // 这里补两个更彻底的动作，避免用户只能杀 App 才能退出。
+            if CGRect(x: 144, y: 176, width: 168, height: 30).contains(p) { return .quitGame }
+            if CGRect(x: 324, y: 176, width: 168, height: 30).contains(p) { return .quitSelf }
         case .theme:
             if CGRect(x: 144, y: 24, width: 300, height: 26).contains(p) {
                 return .toggle("跟随 UU 加速器")
@@ -1389,6 +1403,16 @@ final class UUControlPanel {
         }
         fill(cg, CGRect(x: 144, y: 128, width: 140, height: 26), radius: 7, color: accent)
         text(cg, "我已了解", CGPoint(x: 214, y: 141), 9, .white, bold: true, center: true, centerY: true)
+
+        // 退出动作：游戏由 SpringBoard 侧 kill(2)（App 沙盒 EPERM），
+        // 自身直接 SIGKILL；两者都不走 destroyRemoteCall，避免把宿主拖死。
+        fill(cg, CGRect(x: 144, y: 176, width: 168, height: 30), radius: 8, color: p.btn)
+        stroke(cg, CGRect(x: 144.5, y: 176.5, width: 167, height: 29), radius: 8, color: p.btnBd)
+        text(cg, "退出当前游戏", CGPoint(x: 228, y: 191), 9.5, p.text, bold: true, center: true, centerY: true)
+
+        fill(cg, CGRect(x: 324, y: 176, width: 168, height: 30), radius: 8, color: p.exitBg)
+        stroke(cg, CGRect(x: 324.5, y: 176.5, width: 167, height: 29), radius: 8, color: p.exitBd)
+        text(cg, "退出 UU 加速器", CGPoint(x: 408, y: 191), 9.5, p.red, bold: true, center: true, centerY: true)
     }
 
     private func drawThemePage(_ cg: CGContext) {
