@@ -1511,6 +1511,12 @@ uint64_t _winTapArray;
             _hudRotation = rot;
             [self setAffine:CGAffineTransformMakeRotation(rot)
                          on:_ball selector:"setTransform:"];
+            // 面板开着时转向：整块重排一次（位置/缩放/自转都跟着变）。
+            // 先清旗再走 YES 分支，否则 applyPanelExpanded 会直接 return。
+            if (_panelExpanded) {
+                _panelExpanded = NO;
+                [self applyPanelExpanded:YES];
+            }
             [self applyDrawGeometry];
             AXBridgeLog(@"[UU-WIN]", @"rotation applied %.2f", rot);
         }
