@@ -118,8 +118,10 @@ static const uint64_t  kAXIconScratch = 0x3500;
     uint64_t _panelTextureArray;
     uint64_t _panelIV;        // 面板贴图视图（App 推 PNG，运行时创建）
     uint64_t _drawIV;         // 绘制层贴图视图（App 推整屏 PNG，运行时创建）
-    uint64_t _hostTap;        // 面板整块 tap
-    uint64_t _hostTapArray;
+uint64_t _hostTap;        // 面板整块 tap
+uint64_t _hostTapArray;
+uint64_t _winTap;         // 窗口级 tap：兜底面板块手势（带坐标，App 侧判命中）
+uint64_t _winTapArray;
     uint64_t _action1Array;
     uint64_t _action2Array;
     uint64_t _action3Array;
@@ -962,6 +964,21 @@ static const uint64_t  kAXIconScratch = 0x3500;
     [self clear:_hostTapArray];
     if (!g) return NO;
     CGRect r = [self getRect:g selector:"locationInView:" arg:_host];
+    AXBridgeLog(@"[UU-PANEL]", @"host tap raw=(%.1f,%.1f)", r.origin.x, r.origin.y);
+    if (out) *out = r.origin;
+    return YES;
+}
+
+/// 窗口级 tap 兜底：返回 host 设计坐标（557x360）。点在面板外时返回的坐标
+/// 会落在 0..557/0..360 之外，调用方据此区分「面板点击」与「点空白收起」。
+- (BOOL)takeWinTapPoint:(CGPoint *)out {
+    if (!_winTapArray || !_host) return NO;
+    if ([self countOf:_winTapArray] == 0) return NO;
+    uint64_t g = [self msg:_winTapArray sel:"objectAtIndex:" a0:0 a1:0 a2:0 a3:0];
+    [self clear:_winTapArray];
+    if (!g) return NO;
+    CGRect r = [self getRect:g selector:"locationInView:" arg:_host];
+    AXBridgeLog(@"[UU-PANEL]", @"win tap host=(%.1f,%.1f)", r.origin.x, r.origin.y);
     if (out) *out = r.origin;
     return YES;
 }
@@ -1239,6 +1256,15 @@ static const uint64_t  kAXIconScratch = 0x3500;
         [self main1:_win sel:"addGestureRecognizer:" a0:_tap];
     }
 
+    // 窗口级第二路 tap：只记录手势对象，poll 里读 locationInView:_host。
+    // 面板 _host 上的 tap 在真机上收不到（13:34 实测：dim 能收、host 收不到），
+    // 这里用窗口这层兜底，面板命中全部在 App 侧按坐标判。
+    _winTapArray = [self newArray];
+    _winTap = [self newGesture:"UITapGestureRecognizer" target:_winTapArray];
+    if (_winTap) {
+        [self main1:_win sel:"addGestureRecognizer:" a0:_winTap];
+    }
+
     // 只用 setHidden:NO，不用 makeKeyAndVisible（AX 红线）。
     [self setBool:NO on:_win selector:"setHidden:"];
     AXBridgeLog(@"[UU-WIN]", @"install step=shown win=0x%llx t=+%.3fs", _win,
@@ -1324,6 +1350,7 @@ static const uint64_t  kAXIconScratch = 0x3500;
     if (_tapArray) [self clear:_tapArray];
     if (_panArray) [self clear:_panArray];
     if (_dimTapArray) [self clear:_dimTapArray];
+    if (_winTapArray) [self clear:_winTapArray];
 
     if (expanded) {
         // 先立旗，再动窗口（AX §2.9）：避免 30ms tick 把展开误判为抬手。
@@ -1467,6 +1494,19 @@ static const uint64_t  kAXIconScratch = 0x3500;
             if (self.panelPointHandler) self.panelPointHandler(pt);
             return;
         }
+        // 兜底：host 自己的 tap 在真机上收不到（dim 能收），走窗口这层。
+        // 坐标已是 host 设计坐标（557x360），落在框内 = 面板点击，否则收起。
+        if ([self takeWinTapPoint:&pt]) {
+            if (pt.x >= 0 && pt.y >= 0 && pt.x <= 557.0 && pt.y <= 360.0) {
+                if (self.panelPointHandler) self.panelPointHandler(pt);
+            } else {
+                [self clear:_dimTapArray];
+                [self clear:_panArray];
+                _tapSuppressUntil = CFAbsoluteTimeGetCurrent() + 0.45;
+                if (self.panelTapHandler) self.panelTapHandler();
+            }
+            return;
+        }
         if ([self countOf:_dimTapArray] > 0) {
             [self clear:_dimTapArray];
             // dim 在 canvas 内，窗口级 tap 也会同时收到同一次触摸；
@@ -1482,6 +1522,10 @@ static const uint64_t  kAXIconScratch = 0x3500;
     }
 
     [self pollPan];
+
+    // 收起态窗口 tap 只是球点击，_winTapArray 里攒的坐标没有意义，直接丢，
+    // 否则展开后第一次读到的会是收起时那一下的旧坐标。
+    if (_winTapArray && [self countOf:_winTapArray] > 0) [self clear:_winTapArray];
 
     if ([self countOf:_tapArray] > 0) {
         [self clear:_tapArray];

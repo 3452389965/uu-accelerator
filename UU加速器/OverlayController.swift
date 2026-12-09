@@ -427,6 +427,7 @@ final class OverlayController {
                     let ov = self._overlay
                     self.overlayLock.unlock()
                     guard let ov else { return }
+                    UULOG(.info, "[UU-PANEL]", "tap at %.1f,%.1f", point.x, point.y)
                     let hit = UUControlPanel.shared.handleTap(point)
                     switch hit {
                     case .none:
