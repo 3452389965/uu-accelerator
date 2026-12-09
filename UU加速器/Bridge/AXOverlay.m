@@ -893,13 +893,15 @@ static const uint64_t  kAXIconScratch = 0x3500;
 /// 横屏下会把贴图拉成竖屏尺寸，小地图落到屏幕左下角。
 - (void)applyDrawGeometry {
     if (!_drawIV) return;
-    CGRect winB = [self getRect:_win selector:"bounds"];
-    CGFloat w = winB.size.width  > 1 ? winB.size.width  : _screenBounds.size.width;
-    CGFloat h = winB.size.height > 1 ? winB.size.height : _screenBounds.size.height;
+    // 绘制层挂在 _win 上：收起时窗口只有 60x60，center 必须按窗口 frame 原点
+    // 换算到屏幕中心，否则贴图会以球心为中心、整屏偏移。
+    CGRect winF = [self getRect:_win selector:"frame"];
+    CGFloat w = MIN(_screenBounds.size.width, _screenBounds.size.height);
+    CGFloat h = MAX(_screenBounds.size.width, _screenBounds.size.height);
     if (w < 1 || h < 1) return;
     [self setRect:CGRectMake(0, 0, _drawSize.width, _drawSize.height)
                on:_drawIV selector:"setBounds:"];
-    [self setPoint:CGPointMake(CGRectGetMidX(winB), CGRectGetMidY(winB))
+    [self setPoint:CGPointMake(w / 2.0 - winF.origin.x, h / 2.0 - winF.origin.y)
                 on:_drawIV selector:"setCenter:"];
     [self setAffine:CGAffineTransformMakeRotation(_hudRotation)
                  on:_drawIV selector:"setTransform:"];
@@ -1075,9 +1077,13 @@ static const uint64_t  kAXIconScratch = 0x3500;
 
     // ---- L9 面板（先建，球后建，球在合成树上层）----
     AXBridgeLog(@"[UU-WIN]", @"probe views.1 canvas");
-    _canvas = [self newViewWithFrame:screen];
+    // 场景坐标恒为竖屏：装包时前台可能已是横屏游戏（screen=852x393），
+    // 画布/遮罩必须按短边 x 长边建，否则展开后可见区被横着切一刀。
+    CGFloat Wp0 = MIN(screen.size.width, screen.size.height);
+    CGFloat Hp0 = MAX(screen.size.width, screen.size.height);
+    _canvas = [self newViewWithFrame:CGRectMake(0, 0, Wp0, Hp0)];
     AXBridgeLog(@"[UU-WIN]", @"probe views.2 canvas=0x%llx timeout=%d", _canvas, _rc.lastCallTimedOut);
-    _dim    = [self newViewWithFrame:screen];
+    _dim    = [self newViewWithFrame:CGRectMake(0, 0, Wp0, Hp0)];
     AXBridgeLog(@"[UU-WIN]", @"probe views.3 dim=0x%llx timeout=%d", _dim, _rc.lastCallTimedOut);
     // host 与菜单贴图 1:1（290x230）：贴图按 (0,0) 原尺寸绘制，热区才能用像素坐标
     // 直接对齐；用 320x320 会在右侧/底部留出 30/90pt 的空白卡片，行也整体偏移。
@@ -1160,7 +1166,7 @@ static const uint64_t  kAXIconScratch = 0x3500;
                 CFAbsoluteTimeGetCurrent() - installT0);
 
     // canvas 铺满屏幕；collapsed 时隐藏
-    [self setRect:CGRectMake(0, 0, screen.size.width, screen.size.height)
+    [self setRect:CGRectMake(0, 0, Wp0, Hp0)
                on:_canvas selector:"setFrame:"];
     [self main1:_win sel:"addSubview:" a0:_canvas];
 
@@ -1286,15 +1292,26 @@ static const uint64_t  kAXIconScratch = 0x3500;
 
 - (CGPoint)clamp:(CGPoint)p {
     CGFloat r = kAXHUDBubbleSide / 2.0;
-    CGFloat maxX = MAX(r, _screenBounds.size.width - r);
-    CGFloat maxY = MAX(r, _screenBounds.size.height - r);
+    // 场景坐标恒为竖屏：横屏时 _screenBounds 是 852x393，直接用会把球钳到屏幕外。
+    CGFloat W = MIN(_screenBounds.size.width, _screenBounds.size.height);
+    CGFloat H = MAX(_screenBounds.size.width, _screenBounds.size.height);
+    CGFloat maxX = MAX(r, W - r);
+    CGFloat maxY = MAX(r, H - r);
     return CGPointMake(MAX(r, MIN(p.x, maxX)), MAX(r, MIN(p.y, maxY)));
 }
 
 - (BOOL)moveBubbleTo:(CGPoint)center {
     if (!_win || _panelExpanded) return NO;
     _center = [self clamp:center];
-    [self setPoint:_center on:_win selector:"setCenter:"];
+    // 收起态窗口就是 60x60 的球：直接改 frame，球在窗口内恒为 (30,30)。
+    // 用 frame 而不是 bounds+center，窗口的命中矩形才会跟着球走。
+    [self setRect:CGRectMake(_center.x - kAXHUDBubbleSide / 2.0,
+                             _center.y - kAXHUDBubbleSide / 2.0,
+                             kAXHUDBubbleSide, kAXHUDBubbleSide)
+               on:_win selector:"setFrame:"];
+    [self setPoint:CGPointMake(kAXHUDBubbleSide / 2.0, kAXHUDBubbleSide / 2.0)
+                on:_ball selector:"setCenter:"];
+    [self applyDrawGeometry];
     return YES;
 }
 
@@ -1317,50 +1334,45 @@ static const uint64_t  kAXIconScratch = 0x3500;
         [self setAffine:CGAffineTransformMakeRotation(_hudRotation)
                      on:_ball selector:"setTransform:"];
 
-        // 窗口 bounds 用的是 SpringBoard 场景坐标（恒为竖屏）：宽取短边、高取长边。
-        // 装包时若前台已是横屏游戏，_screenBounds 会是 852x393，直接用会把
-        // 画布铺成横向、球被推出屏幕（20:02 的 host=(16,173) 就是这么来的）。
+        // 窗口直接用 frame 铺满整屏（原点归零）。早先的写法只改 bounds+center：
+        // 渲染没问题，但窗口的命中矩形仍停在 60x60，面板上的点击全部进不来
+        // （12:58 真机：点「小地图绘制」没有任何 panel tap 日志）。
+        // SpringBoard 场景坐标恒为竖屏：宽取短边、高取长边。
         CGFloat Wp = MIN(_screenBounds.size.width, _screenBounds.size.height);
         CGFloat Hp = MAX(_screenBounds.size.width, _screenBounds.size.height);
-        CGRect b = CGRectMake(-(_center.x - kAXHUDBubbleSide / 2.0),
-                              -(_center.y - kAXHUDBubbleSide / 2.0),
-                              Wp, Hp);
-        CGPoint c = CGPointMake(Wp / 2.0, Hp / 2.0);
 
         [self beginCATransaction];
-        [self setRect:b on:_win selector:"setBounds:"];
-        [self setPoint:c on:_win selector:"setCenter:"];
-        [self setRect:CGRectMake(b.origin.x, b.origin.y,
-                                 b.size.width, b.size.height)
-                   on:_canvas selector:"setFrame:"];
+        [self setRect:CGRectMake(0, 0, Wp, Hp) on:_win selector:"setFrame:"];
+        [self setRect:CGRectMake(0, 0, Wp, Hp) on:_canvas selector:"setFrame:"];
+        [self setPoint:_center on:_ball selector:"setCenter:"];
         [self commitCATransaction];
+        [self applyDrawGeometry];
 
         [self setBool:NO on:_canvas selector:"setHidden:"];
         [self setDouble:1.0 on:_canvas selector:"setAlpha:"];
 
-        // 面板避开球。展开后窗口 bounds 原点被挪到“球左上角 = 窗口 (0,0)”，
-        // 于是 canvas 坐标里的可见区 = (bx,by,Wc,Hc)：bx/by 是球左上角，
-        // Wc/Hc 是 SpringBoard 场景的竖屏尺寸（屏幕短边/长边）。
-        // 贴图按 290x230 正向绘制，host 自转 90° 后包围盒宽高互换，布局要按包围盒算。
+        // 面板避开球。展开后窗口 frame 就是屏幕，canvas 坐标 == 屏幕坐标，
+        // 所以球左上角 (bx,by) 直接来自 _center。
+        // 贴图按 557x360 正向绘制，横屏自转 90° 后包围盒宽高互换，布局按包围盒算。
         {
             CGFloat panelW = 557.0;   // 与 App 侧 UUControlPanel.size 一致
             CGFloat panelH = 360.0;
             CGFloat ballSide  = kAXHUDBubbleSide;
             CGFloat margin    = 16.0;
-            CGRect winF = [self getRect:_win    selector:"frame"];
-            CGRect winB = [self getRect:_win    selector:"bounds"];
+            CGFloat bx = _center.x - ballSide / 2.0;
+            CGFloat by = _center.y - ballSide / 2.0;
             CGRect scrB = [self getRect:_screen selector:"bounds"];
-            CGFloat bx = winF.origin.x - winB.origin.x;   // 球左上角（canvas 坐标）
-            CGFloat by = winF.origin.y - winB.origin.y;
             CGFloat sw = scrB.size.width  > 0 ? scrB.size.width  : _screenBounds.size.width;
             CGFloat sh = scrB.size.height > 0 ? scrB.size.height : _screenBounds.size.height;
             CGFloat Wc = MIN(sw, sh);   // 场景坐标恒为竖屏
             CGFloat Hc = MAX(sw, sh);
             BOOL quarter = fabs(sin(_hudRotation)) > 0.5;
-            CGFloat bw = quarter ? panelH : panelW;   // canvas 坐标下的包围盒
-            CGFloat bh = quarter ? panelW : panelH;
-            // canvas 坐标系里可见区恒为 (0,0,Wc,Hc)：canvas.frame == win.bounds，
-            // 所以 canvas 原点就是窗口可见原点；球在其中的位置是 (bx,by)。
+            // 557pt 原尺寸在 393pt 屏上右侧会被切掉（12:57 真机：第二列开关
+            // 整列不可见）。按可用宽度等比缩放，命中测试仍在 557x360 设计坐标里。
+            CGFloat scale = MIN(1.0, (Wc - margin * 2.0) / panelW);
+            if (scale < 0.5) scale = 0.5;
+            CGFloat bw = (quarter ? panelH : panelW) * scale;   // canvas 坐标下的包围盒
+            CGFloat bh = (quarter ? panelW : panelH) * scale;
             CGFloat minX = margin, maxX = Wc - bw - margin;
             CGFloat minY = margin, maxY = Hc - bh - margin;
             if (maxX < minX) maxX = minX;
@@ -1389,21 +1401,26 @@ static const uint64_t  kAXIconScratch = 0x3500;
                        on:_host selector:"setBounds:"];
             [self setPoint:CGPointMake(hx + bw / 2.0, hy + bh / 2.0)
                         on:_host selector:"setCenter:"];
-            [self setAffine:CGAffineTransformMakeRotation(_hudRotation)
-                        on:_host selector:"setTransform:"];
+            CGAffineTransform tr = CGAffineTransformMakeRotation(_hudRotation);
+            tr = CGAffineTransformScale(tr, scale, scale);
+            [self setAffine:tr on:_host selector:"setTransform:"];
             [self commitCATransaction];
-            AXBridgeLog(@"[UU-WIN]", @"panel host=(%.0f,%.0f,%.0f,%.0f) ball=(%.0f,%.0f) screen=%.0fx%.0f rot=%.2f",
-                        hx, hy, bw, bh, bx, by, sw, sh, _hudRotation);
+            AXBridgeLog(@"[UU-WIN]", @"panel host=(%.0f,%.0f,%.0f,%.0f) scale=%.2f ball=(%.0f,%.0f) screen=%.0fx%.0f rot=%.2f",
+                        hx, hy, bw, bh, scale, bx, by, sw, sh, _hudRotation);
         }
     } else {
         [self setBool:YES on:_canvas selector:"setHidden:"];
         [self setDouble:0.0 on:_canvas selector:"setAlpha:"];
 
         [self beginCATransaction];
-        [self setRect:CGRectMake(0, 0, kAXHUDBubbleSide, kAXHUDBubbleSide)
-                   on:_win selector:"setBounds:"];
-        [self setPoint:_center on:_win selector:"setCenter:"];
+        [self setRect:CGRectMake(_center.x - kAXHUDBubbleSide / 2.0,
+                                 _center.y - kAXHUDBubbleSide / 2.0,
+                                 kAXHUDBubbleSide, kAXHUDBubbleSide)
+                   on:_win selector:"setFrame:"];
+        [self setPoint:CGPointMake(kAXHUDBubbleSide / 2.0, kAXHUDBubbleSide / 2.0)
+                    on:_ball selector:"setCenter:"];
         [self commitCATransaction];
+        [self applyDrawGeometry];
 
         self.panelExpanded = NO;
     }
@@ -1517,6 +1534,8 @@ static const uint64_t  kAXIconScratch = 0x3500;
             CGPoint next = [self clamp:CGPointMake(_center.x + dx, _center.y + dy)];
             _center = next;
             [self setPoint:next on:_win selector:"setCenter:"];
+            // 窗口跟着球走，绘制层是窗口子视图，必须重算中心才不会跟着漂。
+            [self applyDrawGeometry];
         }
         return;
     }
