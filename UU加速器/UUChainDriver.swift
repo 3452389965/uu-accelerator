@@ -28,8 +28,21 @@ final class UUChainDriver: ExecutionChainDriving {
     private var safeTeardownDone = false
     /// 当前已加速目标游戏的进程名（菜单「退出游戏」用），只在工作队列/主线程读写。
     private var currentGameProcName: String?
+    /// 当前已加速目标游戏的 bundle id（绘制层前台判定用）。
+    private var currentGameBundleID: String?
     /// 本次加速是否走 SpringBoard 自治控制面（自治模式下不走 RC teardown）。
     private var springBoardInjected = false
+
+    /// 绘制层前台判定：目标游戏 bundle id / 进程名（只读快照）。
+    var activeGameBundleID: String? {
+        lock.lock(); defer { lock.unlock() }
+        return currentGameBundleID
+    }
+
+    var activeGameProcName: String? {
+        lock.lock(); defer { lock.unlock() }
+        return currentGameProcName
+    }
 
     // MARK: ExecutionChainDriving
 
@@ -285,6 +298,9 @@ final class UUChainDriver: ExecutionChainDriving {
         // SB 侧永远匹配不到进程，退出游戏会静默失败。映射缺失就留空并告警。
         let procName = targetProcs?[game.id] ?? ""
         currentGameProcName = procName.isEmpty ? nil : procName
+        let targetBundles = Bundle.main.infoDictionary?["UUTargetBundles"] as? [String: String]
+        let bundleID = targetBundles?[game.id] ?? ""
+        currentGameBundleID = bundleID.isEmpty ? nil : bundleID
         SBHostSharedState.publishTargetProcessName(procName)
         if procName.isEmpty {
             UULOG(.warn, "[UU-ACCEL]", "sid=%@ no p_comm mapping for game=%@", sid, game.id)

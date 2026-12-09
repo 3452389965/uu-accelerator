@@ -52,6 +52,8 @@ final class OverlayController {
     private var _pollTick = 0
     private var _lastDrawBits: UInt32 = .max
     private var _drawPushedBits: UInt32 = .max
+    private var _lastInGame = false
+    private var _gameGateTick = 0
     private var _lastToggleAt: TimeInterval = 0
     private var _panelDemoScheduled = false
     private var _respringRecoveries = 0
@@ -429,8 +431,33 @@ final class OverlayController {
 
         // 绘制配置/贴图同步：poll 每 30ms 一次，每 30 次（≈0.9s）查一次位图变化。
         _pollTick += 1
+        _gameGateTick += 1
+        // 前台判定：每 15 tick（≈0.45s）一次。绘制只在目标游戏前台时可见，
+        // 回桌面/回 UU App 立即隐藏（用户 18:4x：绘制不能一直挂在 App 上）。
+        if _gameGateTick % 15 == 0 { syncGameGate() }
         if _pollTick % 30 == 0 {
             syncDraw(force: false)
+        }
+    }
+
+    /// 前台 App 闸门：只有目标游戏在最前时才让绘制层可见。
+    private func syncGameGate() {
+        let bundle = UUChainDriver.shared.activeGameBundleID
+        let proc = UUChainDriver.shared.activeGameProcName
+        let inGame = GameForeground.isTargetFrontmost(bundle: bundle, proc: proc)
+        if inGame == _lastInGame { return }
+        _lastInGame = inGame
+        UULOG(.info, "[UU-DRAW]", "game foreground=%d bundle=%@ proc=%@",
+              inGame ? 1 : 0, bundle ?? "-", proc ?? "-")
+        if inGame {
+            // 回游戏：强制重推一帧，避免用上一局的旧贴图。
+            syncDraw(force: true)
+        } else {
+            overlayLock.lock()
+            let ov = _overlay
+            overlayLock.unlock()
+            ov?.setDrawVisible(false)
+            _drawPushedBits = .max
         }
     }
 
@@ -612,6 +639,13 @@ final class OverlayController {
     /// 绘制层贴图推送（必须跑在 rcQueue）：位图由 AXHUDCanvasImageRenderer 生成，
     /// 走 AXOverlay 的 updateDrawTexture:，和面板贴图同一条 RemoteCall 通路。
     private func syncDraw(force: Bool) {
+        guard _lastInGame else {
+            overlayLock.lock()
+            let ov = _overlay
+            overlayLock.unlock()
+            ov?.setDrawVisible(false)
+            return
+        }
         let bits = UUControlPanel.shared.drawBits()
         if force || bits != _lastDrawBits {
             _lastDrawBits = bits
@@ -628,6 +662,11 @@ final class OverlayController {
         let overlay = _overlay
         overlayLock.unlock()
         guard let overlay else { return }
+        // 不在目标游戏前台时不推贴图（避免把绘制挂到桌面/其它 App 上）。
+        guard _lastInGame else {
+            overlay.setDrawVisible(false)
+            return
+        }
 
         let panel = UUControlPanel.shared
         let bits = panel.drawBits() & ~(UInt32(1) << 31)
@@ -1901,5 +1940,36 @@ enum AXHUDDrawScene {
             r.addText("斩杀", position: CGPoint(x: kp.x, y: kp.y - 62),
                       fontSize: 12, color: warn)
         }
+    }
+}
+
+// MARK: - 前台 App 判定（绘制层只在游戏里可见）
+
+/// SpringBoardServices 的 SBSCopyFrontmostApplicationDisplayIdentifier 是
+/// AX 同款数据源：取当前最前台 App 的 bundle id，不需要注入、不需要私有 entitlement。
+/// 取不到（私有符号被裁/沙盒拒绝）时退化为「目标进程是否存在」。
+enum GameForeground {
+    private typealias FrontmostFn = @convention(c) () -> Unmanaged<CFString>?
+
+    private static let frontmostFn: FrontmostFn? = {
+        let path = "/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"
+        guard let handle = dlopen(path, RTLD_NOW) else { return nil }
+        guard let sym = dlsym(handle, "SBSCopyFrontmostApplicationDisplayIdentifier") else { return nil }
+        return unsafeBitCast(sym, to: FrontmostFn.self)
+    }()
+
+    static func frontmostBundle() -> String? {
+        guard let fn = frontmostFn, let value = fn() else { return nil }
+        return value.takeRetainedValue() as String
+    }
+
+    /// bundle 优先；没有登记 bundle 时按进程名兜底。
+    static func isTargetFrontmost(bundle: String?, proc: String?) -> Bool {
+        if let fg = frontmostBundle() {
+            guard let bundle, !bundle.isEmpty else { return false }
+            return fg == bundle
+        }
+        guard let proc, !proc.isEmpty, KernelManager.shared.ready else { return false }
+        return KernelManager.shared.laraBridge.findProcessNamed(proc) != 0
     }
 }
