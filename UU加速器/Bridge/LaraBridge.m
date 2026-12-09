@@ -11,7 +11,13 @@
 #import "vfs.h"
 #import "vnode.h"
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
+/* iOS SDK 的 <mach/mach_vm.h> 是 "#error unsupported" 桩，mach_vm_* 原型
+ * 需要自己声明（与 KXP.m / KernelPrimitives.m 同做法）。 */
+extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
+                                            mach_vm_address_t address,
+                                            mach_vm_size_t size,
+                                            mach_vm_address_t data,
+                                            mach_vm_size_t *outsize);
 #import <fcntl.h>
 #import <unistd.h>
 
