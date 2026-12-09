@@ -62,7 +62,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// 任务端口（实验）：把本进程一个 receive right 的 ip_kobject 指向目标 task，
 /// 用 mach_vm_read_overwrite 读匿名堆页（vmmapremotepage 只对文件页有效）。
 - (uint32_t)createTaskPortForTask:(uint64_t)task NS_SWIFT_NAME(createTaskPort(forTask:));
-- (NSData *)readWithTaskPort:(uint32_t)port address:(uint64_t)address size:(uint64_t)size NS_SWIFT_NAME(read(taskPort:address:size:));
+- (nullable NSData *)readWithTaskPort:(uint32_t)port address:(uint64_t)address size:(uint64_t)size NS_SWIFT_NAME(read(taskPort:address:size:));
 - (void)destroyTaskPort:(uint32_t)port NS_SWIFT_NAME(destroyTaskPort(_:));
 
 /// 日志转发：block 在 lara 内部线程回调，调用方负责派发到 UULOG。
