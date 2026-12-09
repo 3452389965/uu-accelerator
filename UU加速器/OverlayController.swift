@@ -2055,6 +2055,8 @@ final class GameLink {
 
     private var proc: UInt64 = 0
     private var task: UInt64 = 0
+    private var taskPort: UInt32 = 0
+    private var taskPortTried = false
     private var lastTry: TimeInterval = 0
     private var lastLog: TimeInterval = 0
     private var logged = false
@@ -2080,6 +2082,11 @@ final class GameLink {
             return
         }
         if p != proc {
+            if taskPort != 0 {
+                KernelManager.shared.laraBridge.destroyTaskPort(taskPort)
+                taskPort = 0
+                taskPortTried = false
+            }
             proc = p
             task = bridge.task(forProcess: p)
             unityBase = 0; metadataVA = 0; metadataSize = 0
@@ -2093,7 +2100,10 @@ final class GameLink {
         }
         attached = unityBase != 0
         if attached && metadataVA == 0 { locateMetadata(bridge) }
-        if attached { probeIfNeeded() }
+        if attached {
+            probeTaskPortIfRequested(bridge)
+            probeIfNeeded()
+        }
         dumpGameFilesIfRequested()
 
         if !logged || now - lastLog > 10 {
@@ -2203,8 +2213,30 @@ final class GameLink {
             UULOG(.info, "[UU-GAME]", "metadata head magic=%@ va=0x%llx size=%llu",
                   magic, metadataVA, metadataSize)
         }
+        probeTaskPortIfRequested(bridge)
         dumpModuleHeaderIfRequested(bridge)
         dumpMetadataIfRequested(bridge)
+    }
+
+    /// UU_TASKPORT=1：验证伪造 task port 能否读匿名堆页（实体对象所在页）。
+    private func probeTaskPortIfRequested(_ bridge: LaraBridge) {
+        guard !taskPortTried,
+              ProcessInfo.processInfo.environment["UU_TASKPORT"] == "1",
+              attached else { return }
+        taskPortTried = true
+        taskPort = bridge.createTaskPort(forTask: task)
+        guard taskPort != 0 else {
+            UULOG(.warn, "[UU-GAME]", "task port create failed task=0x%llx", task)
+            return
+        }
+        if let data = bridge.read(taskPort: taskPort, address: unityBase, size: 0x1000),
+           data.count >= 4 {
+            let magic = data.withUnsafeBytes { $0.load(as: UInt32.self) }
+            UULOG(.info, "[UU-GAME]", "task port read ok magic=0x%08x port=%u",
+                  magic, taskPort)
+        } else {
+            UULOG(.warn, "[UU-GAME]", "task port read failed port=%u", taskPort)
+        }
     }
 
     /// 把 UnityFramework 的 Mach-O 头 + 段表落盘/落日志：后续按 __TEXT 区间
