@@ -136,6 +136,9 @@ uint64_t _winTapArray;
     CGRect   _screenBounds;
     CGPoint  _center;
     CGPoint  _lastScreen;
+    CGPoint  _lastHostPoint;  // 触摸在面板设计坐标里的最后位置（Began/Changed 时记录）
+    CGPoint  _pendingTap;     // 面板展开时待派发的 tap 落点
+    BOOL     _hasPendingTap;
     CGFloat  _hudRotation;    // 场景→屏幕的反向自转角（横屏 = ±π/2）
     CGSize   _drawSize;       // 当前绘制贴图的点尺寸（横竖屏切换后重算）
     CGFloat  _dragDistance;
@@ -745,9 +748,8 @@ uint64_t _winTapArray;
     // 这样不再需要每行一个透明热区 + 一个数组（旧方案 5 组，约 100 次远程调用）。
     _hostTapArray = [self newArray];
     _hostTap = [self newGesture:"UITapGestureRecognizer" target:_hostTapArray];
-    if (_hostTap) {
-        [self main1:host sel:"addGestureRecognizer:" a0:_hostTap];
-    }
+    // 故意不挂到 host 上：面板点击统一由窗口那个长按(0s)手势判定，
+    // 多挂一个 tap 会和它抢同一次触摸（13:52 实测：后挂的会把先挂的顶掉）。
     AXBridgeLog(@"[UU-WIN]", @"panel tap installed host=0x%llx arr=0x%llx tap=0x%llx",
                 host, _hostTapArray, _hostTap);
 }
@@ -1152,9 +1154,7 @@ uint64_t _winTapArray;
     // dim 点击：target 是 NSMutableArray，action 是 addObject:（App 轮询计数）
     _dimTapArray = [self newArray];
     _dimTap = [self newGesture:"UITapGestureRecognizer" target:_dimTapArray];
-    if (_dimTap) {
-        [self main1:_dim sel:"addGestureRecognizer:" a0:_dimTap];
-    }
+    // 同上：dim 不再单独挂 tap，点空白收起由窗口长按手势按坐标判。
     AXBridgeLog(@"[UU-WIN]", @"install step=gesture arr=0x%llx tap=0x%llx calls=%lu t=+%.3fs",
                 _dimTapArray, _dimTap, (unsigned long)_rcCalls, CFAbsoluteTimeGetCurrent() - installT0);
 
@@ -1246,17 +1246,17 @@ uint64_t _winTapArray;
         _captureNotify = YES;
     }
 
-    // ---- L4 手势：pan + tap，target 都是 NSMutableArray ----
+    // ---- L4 手势：单个「长按(0s)」承担 tap + 拖动 ----
+    // 不用 UITapGestureRecognizer：它的 locationInView: 在 poll 里读到的恒是
+    // host 中心（14:13 真机：点 (110,224) 读到 (278.5,180)），拿不到真实落点。
+    // 长按(0s) 在 Began/Changed 阶段触摸还活着，坐标是准的；Ended 时用最后
+    // 记录的点判 tap。只挂这一个，避免两个手势互相顶掉（13:52 实测）。
     _panArray = [self newArray];
-    _pan = [self newGesture:"UIPanGestureRecognizer" target:_panArray];
+    _pan = [self newGesture:"UILongPressGestureRecognizer" target:_panArray];
     if (_pan) {
+        [self setDouble:0.0 on:_pan selector:"setMinimumPressDuration:"];
+        [self setDouble:10000.0 on:_pan selector:"setAllowableMovement:"];
         [self main1:_win sel:"addGestureRecognizer:" a0:_pan];
-    }
-
-    _tapArray = [self newArray];
-    _tap = [self newGesture:"UITapGestureRecognizer" target:_tapArray];
-    if (_tap) {
-        [self main1:_win sel:"addGestureRecognizer:" a0:_tap];
     }
 
     // 注意：不要再给 _win 挂第二个 tap。13:52 实测：同一次触摸只有一个 tap
@@ -1484,22 +1484,20 @@ uint64_t _winTapArray;
         }
     }
 
+    // 手势统一在 pollPan 里判定（长按 0s：tap / 拖动 / 面板点击）。
+    // 收起态和展开态都要跑，否则面板上的触摸没人读。
+    [self pollPan];
+
     if (_panelExpanded) {
-        // 菜单动作优先于 dim 收起：热区视图在 host 内，dim tap 不会收到菜单点击；
-        // 这里仍先读动作数组，避免触摸事件分发顺序波动时丢失动作。
-        CGPoint pt = CGPointZero;
-        if ([self takePanelTapPoint:&pt]) {
-            if (self.panelPointHandler) self.panelPointHandler(pt);
-            return;
-        }
-        // 兜底：host 自己的 tap 在真机上收不到（dim 能收），走窗口这层。
-        // 坐标已是 host 设计坐标（557x360），落在框内 = 面板点击，否则收起。
-        if ([self takeWindowTapPoint:&pt]) {
-            if (pt.x >= 0 && pt.y >= 0 && pt.x <= 557.0 && pt.y <= 360.0) {
-                if (self.panelPointHandler) self.panelPointHandler(pt);
+        if (_hasPendingTap) {
+            _hasPendingTap = NO;
+            CGPoint p = _pendingTap;
+            AXBridgeLog(@"[UU-PANEL]", @"press tap host=(%.1f,%.1f)", p.x, p.y);
+            if (p.x >= 0 && p.y >= 0 && p.x <= 557.0 && p.y <= 360.0) {
+                if (self.panelPointHandler) self.panelPointHandler(p);
             } else {
+                // 点在面板外 = 点空白收起。
                 [self clear:_dimTapArray];
-                [self clear:_panArray];
                 _tapSuppressUntil = CFAbsoluteTimeGetCurrent() + 0.45;
                 if (self.panelTapHandler) self.panelTapHandler();
             }
@@ -1507,86 +1505,73 @@ uint64_t _winTapArray;
         }
         if ([self countOf:_dimTapArray] > 0) {
             [self clear:_dimTapArray];
-            // dim 在 canvas 内，窗口级 tap 也会同时收到同一次触摸；
-            // 不清窗口数组，收起后的下一 tick 会把这次点击当成球点击再展开。
-            [self clear:_tapArray];
-            [self clear:_panArray];
-            // 同一次触摸的窗口级 tap 往往晚于 dim tap 几十毫秒才入队，
-            // 这里开一个短抑制窗，避免刚收起就被同一个点击重新展开。
             _tapSuppressUntil = CFAbsoluteTimeGetCurrent() + 0.45;
             if (self.panelTapHandler) self.panelTapHandler();
         }
         return;
     }
-
-    [self pollPan];
-
-    // 收起态窗口 tap 只是球点击，_winTapArray 里攒的坐标没有意义，直接丢，
-    // 否则展开后第一次读到的会是收起时那一下的旧坐标。
-    if (_winTapArray && [self countOf:_winTapArray] > 0) [self clear:_winTapArray];
-
-    if ([self countOf:_tapArray] > 0) {
-        [self clear:_tapArray];
-        if (CFAbsoluteTimeGetCurrent() >= _tapSuppressUntil) {
-            if (self.tapHandler) self.tapHandler();
-        }
-    }
 }
 
 - (void)pollPan {
-    if ([self countOf:_panArray] == 0) return;
+    if (!_panArray || [self countOf:_panArray] == 0) return;
 
     uint64_t g = [self msg:_panArray sel:"lastObject" a0:0 a1:0 a2:0 a3:0];
+    [self clear:_panArray];
     if (!g) {
-        [self clear:_panArray];
         return;
     }
 
     NSInteger state = (NSInteger)[self msg:g sel:"state" a0:0 a1:0 a2:0 a3:0];
-    CGPoint loc = [self pointOf:g selector:"locationInView:"];
-    // locationInView: 是窗口坐标（bounds 0,0,60,60）；窗口 frame.origin = _center - 30。
-    // 直接用 _center 还原屏幕坐标，不再每 tick 远程读 frame（少 6 次跨进程调用，
-    // 也避免 frame 与 setCenter: 之间的时序差）。不能只用窗口坐标增量：
-    // 窗口跟着手指移动后，窗口坐标增量会归零。
-    CGPoint screen = CGPointMake(_center.x - kAXHUDBubbleSide / 2.0 + loc.x,
-                                 _center.y - kAXHUDBubbleSide / 2.0 + loc.y);
+    // 坐标只在触摸还活着（Began/Changed）时读：Ended 之后再读 locationInView:
+    // 拿到的是视图中心，不是手指位置（14:13 实测）。
+    if (state == 1 || state == 2) {
+        CGPoint loc = [self pointOf:g selector:"locationInView:"];
+        CGRect winF = [self getRect:_win selector:"frame"];
+        CGPoint screen = CGPointMake(loc.x + winF.origin.x, loc.y + winF.origin.y);
+        CGRect hr = [self getRect:g selector:"locationInView:" arg:_host];
+        _lastHostPoint = hr.origin;
 
-    if (state == 1) { // Began
-        _dragging = YES;
-        _lastScreen = screen;
-        _dragDistance = 0;
-        return;
-    }
-
-    if (state == 2) { // Changed
-        if (!_dragging) {
+        if (state == 1) { // Began
             _dragging = YES;
             _lastScreen = screen;
             _dragDistance = 0;
+            AXBridgeLog(@"[UU-PANEL]", @"press began screen=(%.1f,%.1f) host=(%.1f,%.1f)",
+                        screen.x, screen.y, hr.origin.x, hr.origin.y);
             return;
         }
 
+        // Changed
         CGFloat dx = screen.x - _lastScreen.x;
         CGFloat dy = screen.y - _lastScreen.y;
         _lastScreen = screen;
         _dragDistance += hypot(dx, dy);
 
-        // 小于 5pt 视为抖动，不移动窗口。
-        if (_dragDistance > 5.0) {
+        // 小于 5pt 视为抖动，不移动窗口；展开态不拖球。
+        if (!_panelExpanded && _dragDistance > 5.0) {
             CGPoint next = [self clamp:CGPointMake(_center.x + dx, _center.y + dy)];
             _center = next;
-            [self setPoint:next on:_win selector:"setCenter:"];
-            // 窗口跟着球走，绘制层是窗口子视图，必须重算中心才不会跟着漂。
+            [self setRect:CGRectMake(next.x - kAXHUDBubbleSide / 2.0,
+                                     next.y - kAXHUDBubbleSide / 2.0,
+                                     kAXHUDBubbleSide, kAXHUDBubbleSide)
+                       on:_win selector:"setFrame:"];
+            [self setPoint:CGPointMake(kAXHUDBubbleSide / 2.0, kAXHUDBubbleSide / 2.0)
+                        on:_ball selector:"setCenter:"];
             [self applyDrawGeometry];
         }
         return;
     }
 
     if (state == 3 || state == 4) { // Ended / Cancelled
+        BOOL isTap = (state == 3 && _dragDistance < 8.0);
         _dragging = NO;
         _dragDistance = 0;
-        _lastScreen = screen;
-        [self clear:_panArray];
+        if (!isTap) return;
+        if (_panelExpanded) {
+            _pendingTap = _lastHostPoint;
+            _hasPendingTap = YES;
+        } else if (CFAbsoluteTimeGetCurrent() >= _tapSuppressUntil) {
+            if (self.tapHandler) self.tapHandler();
+        }
     }
 }
 
