@@ -1153,11 +1153,6 @@ final class UUControlPanel {
                     return .slider(name, max(0, min(1, (p.x - 144) / 340)))
                 }
             }
-        case .about:
-            // 退出动作挂在版本页下方：AX 1.5.3 把「退出HUD」放在工具区，
-            // 这里补两个更彻底的动作，避免用户只能杀 App 才能退出。
-            if CGRect(x: 144, y: 176, width: 168, height: 30).contains(p) { return .quitGame }
-            if CGRect(x: 324, y: 176, width: 168, height: 30).contains(p) { return .quitSelf }
         case .theme:
             if CGRect(x: 144, y: 24, width: 300, height: 26).contains(p) {
                 return .toggle("跟随 UU 加速器")
@@ -1176,6 +1171,10 @@ final class UUControlPanel {
             if CGRect(x: 144, y: 262, width: 172, height: 26).contains(p) { return .theme(-1) }
         case .about:
             if CGRect(x: 144, y: 128, width: 140, height: 26).contains(p) { return .tab(3) }
+            // 退出动作挂在版本页下方：AX 1.5.3 把「退出HUD」放在工具区，
+            // 这里补两个更彻底的动作，避免用户只能杀 App 才能退出。
+            if CGRect(x: 144, y: 176, width: 168, height: 30).contains(p) { return .quitGame }
+            if CGRect(x: 324, y: 176, width: 168, height: 30).contains(p) { return .quitSelf }
         }
         return .none
     }
