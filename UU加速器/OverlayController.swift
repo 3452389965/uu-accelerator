@@ -63,6 +63,9 @@ final class OverlayController {
     private var _lastDrawPushAt: TimeInterval = 0
     /// 端口接近上限时暂停 RemoteCall 往返（兜底，根因在 pac.m）。
     private var _portPressure = false
+    /// 闸门兜底：目标进程 CPU 采样（只在 gateQueue 读写）。
+    private var _cpuLast: UInt64 = 0
+    private var _cpuAdvance = 0
     private var _lastToggleAt: TimeInterval = 0
     private var _panelDemoScheduled = false
     private var _respringRecoveries = 0
@@ -463,6 +466,9 @@ final class OverlayController {
         // 前台判定：每 30 tick（≈0.9s）一次，且走独立队列 + 超时，绝不在
         // rcQueue 上直接调 SBS（那是同步 XPC，SpringBoard 忙时会挂住整条链）。
         // 回桌面/回 UU App 立即隐藏（用户 18:4x：绘制不能一直挂在 App 上）。
+        // 闸门依赖 GameLink 的 task port（CPU 采样），所以即使没进游戏也要
+        // 维持 attach；refresh 内部 2s 节流，重复调用无额外开销。
+        if _gameGateTick % 30 == 0 { GameLink.shared.refresh() }
         if _gameGateTick % 30 == 0 { syncGameGate() }
         // 调试探针：不依赖前台闸门，直接把 attach / 模块 / metadata 结果落日志。
         // 只在 UU_GAME_PROBE=1 时启用，正常路径零开销。
@@ -527,22 +533,37 @@ final class OverlayController {
             guard let self else { return }
             // 同步 XPC 放到独立队列，0.8s 超时；超时当 nil，绝不拖住 rcQueue。
             let raw = GameForeground.frontmostBundle(timeout: 0.8)
-            let inGame = GameForeground.isTargetFrontmost(raw: raw, bundle: bundle, proc: proc)
+            var inGame = GameForeground.isTargetFrontmost(raw: raw, bundle: bundle, proc: proc)
+            var source = inGame ? "fbs" : "nil"
+            if !inGame {
+                // iOS 18 沙盒里 FBSDisplayLayout 的 elements 恒为 0（11:49 实测
+                // n=0 到底），只能换判据：目标进程 CPU 还在涨就说明它没被挂起，
+                // 前台游戏一定在涨，后台/桌面上的游戏 1~5s 内就停。
+                let cpu = GameLink.shared.cpuMicros()
+                let advancing = cpu > 0 && self._cpuLast > 0 && cpu > self._cpuLast
+                self._cpuLast = cpu
+                self._cpuAdvance = advancing ? self._cpuAdvance + 1 : 0
+                if self._cpuAdvance >= 2 { inGame = true; source = "cpu" }
+            } else {
+                self._cpuAdvance = 0
+            }
             self.rcQueue.async {
                 self._gateInFlight = false
-                self.applyGameGate(inGame, raw: raw, bundle: bundle, proc: proc)
+                self.applyGameGate(inGame, raw: raw, bundle: bundle, proc: proc, source: source)
             }
         }
     }
 
     /// 只在 rcQueue 上调用。
-    private func applyGameGate(_ inGame: Bool, raw: String?, bundle: String?, proc: String?) {
+    private func applyGameGate(_ inGame: Bool, raw: String?, bundle: String?,
+                               proc: String?, source: String = "-") {
         _gateLogTick += 1
         // 每 4 次（≈3.6s）落一条原始值：闸门不翻转时能直接看到是 nil、
         // 还是 bundle 不匹配，而不是靠猜。
         if _gateLogTick % 4 == 1 {
-            UULOG(.info, "[UU-GATE]", "raw=%@ target=%@ proc=%@ inGame=%d",
-                  raw ?? "nil", bundle ?? "-", proc ?? "-", inGame ? 1 : 0)
+            UULOG(.info, "[UU-GATE]", "raw=%@ target=%@ proc=%@ inGame=%d src=%@ cpu=%llu adv=%d",
+                  raw ?? "nil", bundle ?? "-", proc ?? "-", inGame ? 1 : 0, source,
+                  _cpuLast, _cpuAdvance)
         }
         if inGame == _lastInGame { return }
         _lastInGame = inGame
@@ -2071,6 +2092,7 @@ final class GameLink {
     private var taskPortTried = false
     private var lastTry: TimeInterval = 0
     private var lastModuleTry: TimeInterval = 0
+    private var lastFullScan: TimeInterval = 0
     private var lastLog: TimeInterval = 0
     private var logged = false
     private var metadataFileSize: UInt64 = 0
@@ -2121,6 +2143,11 @@ final class GameLink {
         if unityBase == 0 && now - lastModuleTry >= 6.0 {
             lastModuleTry = now
             unityBase = findUnityBase(bridge)
+            // r-x 过滤可能被 prot 字段误读挡掉，30s 补一次全区间扫描。
+            if unityBase == 0 && now - lastFullScan >= 30.0 {
+                lastFullScan = now
+                unityBase = findUnityBase(bridge, includeAll: true)
+            }
         }
         attached = unityBase != 0
         if attached && metadataVA == 0 { locateMetadataBySize(bridge) }
@@ -2143,31 +2170,43 @@ final class GameLink {
     /// MH_MAGIC_64 + LC_ID_DYLIB 是否含 UnityFramework。游戏进程有一万多个
     /// vmmap 区，逐区 copyRemotePage 会把内核 vmmapentry 改烂（每页一次），
     /// 所以必须按 protection 收窄到几十个可执行区。
-    private func findUnityBase(_ bridge: LaraBridge) -> UInt64 {
+    private func findUnityBase(_ bridge: LaraBridge, includeAll: Bool = false) -> UInt64 {
         let regions = bridge.regions(forTask: task)
         regionCount = regions.count
-        var scanned = 0
+        var scanned = 0, readOK = 0, magicOK = 0
+        var samples: [String] = []
         for r in regions {
             guard let start = r["start"]?.uint64Value,
-                  let prot = r["prot"]?.intValue, (prot & 4) != 0 else { continue }
+                  let prot = r["prot"]?.intValue else { continue }
+            if !includeAll && (prot & 4) == 0 { continue }
             scanned += 1
-            guard let d = readRemote(bridge, address: start, size: 0x1000), d.count >= 0x1000 else { continue }
+            guard let d = strictRead(bridge, address: start, size: 0x4000), d.count >= 0x1000 else {
+                if samples.count < 3 { samples.append(String(format: "0x%llx:fail", start)) }
+                continue
+            }
+            readOK += 1
             let magic = d.withUnsafeBytes { $0.load(as: UInt32.self) }
+            if magic == 0xfeedfacf { magicOK += 1 }
+            if samples.count < 3 {
+                samples.append(String(format: "0x%llx:m=%08x", start, magic))
+            }
             guard magic == 0xfeedfacf else { continue }
             let ncmds: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: 16, as: UInt32.self) }
+            let sizeofcmds: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: 20, as: UInt32.self) }
+            let limit = min(Int(sizeofcmds) + 32, d.count)
             var off = 32
-            for _ in 0..<min(ncmds, 256) {
-                guard off + 8 <= 0x1000 else { break }
+            for _ in 0..<min(ncmds, 512) {
+                guard off + 8 <= limit else { break }
                 let cmd: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: off, as: UInt32.self) }
                 let size: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: off + 4, as: UInt32.self) }
-                guard size >= 8, off + Int(size) <= 0x1000 else { break }
-                if cmd == 0xd {
+                guard size >= 8, off + Int(size) <= limit else { break }
+                if cmd == 0xd {   // LC_ID_DYLIB
                     let nameOff: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: off + 8, as: UInt32.self) }
                     if nameOff >= 8 && nameOff < size {
                         let s = d.subdata(in: (off + Int(nameOff))..<(off + Int(size)))
                         if let name = String(data: s, encoding: .utf8), name.contains("UnityFramework") {
-                            UULOG(.info, "[UU-GAME]", "unity base=0x%llx scanned=%d/%d",
-                                  start, scanned, regions.count)
+                            UULOG(.info, "[UU-GAME]", "unity base=0x%llx scanned=%d/%d all=%d",
+                                  start, scanned, regions.count, includeAll ? 1 : 0)
                             return start
                         }
                     }
@@ -2175,8 +2214,33 @@ final class GameLink {
                 off += Int(size)
             }
         }
-        UULOG(.info, "[UU-GAME]", "unity base not found scanned=%d/%d", scanned, regions.count)
+        UULOG(.info, "[UU-GAME]", "unity scan r-x=%d readOK=%d magicOK=%d regions=%d all=%d %@",
+              scanned, readOK, magicOK, regions.count, includeAll ? 1 : 0,
+              samples.joined(separator: ","))
         return 0
+    }
+
+    /// 只走伪造 task port 的读；失败返回 nil（区别于 readRemote 的补零语义），
+    /// 这样扫描时能把「读不到」和「读到但不是 Mach-O」分开。
+    private func strictRead(_ bridge: LaraBridge, address: UInt64, size: Int) -> Data? {
+        if taskPort != 0,
+           let d = bridge.read(taskPort: taskPort, address: address, size: UInt64(size)),
+           d.count == size {
+            return d
+        }
+        var out = Data(count: size)
+        var got = 0
+        let ok: Bool = out.withUnsafeMutableBytes { buf -> Bool in
+            guard let base = buf.baseAddress else { return false }
+            var off = 0
+            while off < size {
+                if bridge.copyRemotePage(address + UInt64(off), task: task,
+                                         into: base.advanced(by: off)) { got += 1 }
+                off += 0x1000
+            }
+            return true
+        }
+        return (ok && got > 0) ? out : nil
     }
 
     /// global-metadata.dat 是 mmap 的只读文件页，区间大小等于文件大小按页取整。
@@ -2223,16 +2287,22 @@ final class GameLink {
             return
         }
         dumpedGameFiles = true
-        let root = "/private/var/containers/Bundle/Application"
-        let entries = bridge.vfsListDir(root)
-        UULOG(.info, "[UU-GAME]", "vfs list %@ entries=%d", root, entries.count)
-        var bundle: String?
-        for e in entries {
-            let dir = root + "/" + e
-            let names = bridge.vfsListDir(dir)
-            if names.contains("smoba.app") {
-                bundle = dir + "/smoba.app"
-                break
+        // 优先用宿主传进来的绝对路径（UU_SMOBA_BUNDLE）：vfs_listdir 在
+        // /private/var/containers/Bundle/Application 上返回 0 条（11:48 实测），
+        // 逐层列举这条路走不通。
+        var bundle: String? = ProcessInfo.processInfo.environment["UU_SMOBA_BUNDLE"]
+        if bundle?.isEmpty == true { bundle = nil }
+        if bundle == nil {
+            let root = "/private/var/containers/Bundle/Application"
+            let entries = bridge.vfsListDir(root)
+            UULOG(.info, "[UU-GAME]", "vfs list %@ entries=%d", root, entries.count)
+            for e in entries {
+                let dir = root + "/" + e
+                let names = bridge.vfsListDir(dir)
+                if names.contains("smoba.app") {
+                    bundle = dir + "/smoba.app"
+                    break
+                }
             }
         }
         guard let bundle else {
@@ -2501,6 +2571,25 @@ final class GameLink {
     /// 不画演示敌人。校准后在这里读 UnityFramework 的实体数组并换算屏幕坐标。
     func snapshot() -> [AXHUDEntity] {
         return []
+    }
+
+    /// 目标进程累计 CPU 时间（微秒）。iOS 把后台 App 挂起后线程不再调度，
+    /// CPU 时间就停止增长 —— 比 p_stat / suspend_count 都可靠，也不需要
+    /// 额外内核偏移。闸门在 FBS 拿不到元素时用它兜底。
+    func cpuMicros() -> UInt64 {
+        guard taskPort != 0 else { return 0 }
+        var info = task_basic_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_basic_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr: kern_return_t = withUnsafeMutablePointer(to: &info) { p in
+            p.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { q in
+                task_info(task_port_t(taskPort), task_flavor_t(TASK_BASIC_INFO), q, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return 0 }
+        let sec = UInt64(max(0, info.user_time.seconds)) + UInt64(max(0, info.system_time.seconds))
+        let usec = UInt64(max(0, info.user_time.microseconds)) + UInt64(max(0, info.system_time.microseconds))
+        return sec * 1_000_000 + usec
     }
 }
 
