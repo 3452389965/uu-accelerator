@@ -468,13 +468,13 @@ final class OverlayController {
         // 回桌面/回 UU App 立即隐藏（用户 18:4x：绘制不能一直挂在 App 上）。
         // 闸门依赖 GameLink 的 task port（CPU 采样），所以即使没进游戏也要
         // 维持 attach；refresh 内部 2s 节流，重复调用无额外开销。
-        if _gameGateTick % 30 == 0 { GameLink.shared.refresh() }
+        if _gameGateTick % 30 == 0 { GameLink.shared.refreshAsync() }
         if _gameGateTick % 30 == 0 { syncGameGate() }
         // 调试探针：不依赖前台闸门，直接把 attach / 模块 / metadata 结果落日志。
         // 只在 UU_GAME_PROBE=1 时启用，正常路径零开销。
         if _gameGateTick % 30 == 0,
            ProcessInfo.processInfo.environment["UU_GAME_PROBE"] == "1" {
-            GameLink.shared.refresh()
+            GameLink.shared.refreshAsync()
             GameLink.shared.probe()
         }
         if _pollTick % 12 == 0 {
@@ -768,7 +768,7 @@ final class OverlayController {
         }
         // 每帧都探一次游戏进程（内部 2s 节流）：模块基址 / metadata 只解析一次，
         // 之后 snapshot() 直接按偏移表读实体。
-        GameLink.shared.refresh()
+        GameLink.shared.refreshAsync()
         let entities = GameLink.shared.snapshot()
         // 没有真实实体时只维持 0.5Hz 的 HUD 骨架刷新：RemoteCall 每次往返都会
         // 消耗端口，4Hz 空转会在 1 小时内撞 131072 端口上限（19:01 真机已复现）。
@@ -2100,12 +2100,33 @@ final class GameLink {
     private var lastCpuLog: TimeInterval = 0
     private var lastMagicScan: TimeInterval = 0
 
+    // 扫描专用串行队列。mach_vm_read_overwrite 读一个已被压缩的后台进程
+    // 页面时会一直等 page-in（14:13 实测卡了三分钟以上），跑在主线程就是
+    // 整 App 假死：日志停在 task port 那一行，心跳和 poll 全停。
+    private let scanQueue = DispatchQueue(label: "uu.gamelink.scan", qos: .utility)
+    private var scanning = false
+
     private init() {}
+
+    /// 异步版 refresh：扫描丢到 scanQueue，主线程只读结果。
+    func refreshAsync() {
+        guard !scanning else { return }
+        scanning = true
+        scanQueue.async { [weak self] in
+            self?.refresh()
+            self?.scanning = false
+        }
+    }
 
     /// 2s 节流；模块基址与 metadata 只解析一次，进程重启后自动重来。
     func refresh(force: Bool = false) {
         guard KernelManager.shared.ready else {
             attached = false
+            return
+        }
+        // UU 自己在前台 = 游戏在后台，页大概率被压缩，读它就是拿阻塞换数据。
+        // 直接跳过，等用户切回游戏（UU 转后台）再扫。
+        if !force && UIApplication.shared.applicationState == .active {
             return
         }
         let now = Date().timeIntervalSince1970
@@ -2203,7 +2224,7 @@ final class GameLink {
             if (start & 0xFFF) != 0 { continue }
             if let e = r["end"]?.uint64Value, e <= start { continue }
             scanned += 1
-            guard let d = strictRead(bridge, address: start, size: 0x4000), d.count >= 0x1000 else {
+            guard let d = strictRead(bridge, address: start, size: 0x1000), d.count >= 0x1000 else {
                 if samples.count < 3 { samples.append(String(format: "0x%llx:fail", start)) }
                 continue
             }
