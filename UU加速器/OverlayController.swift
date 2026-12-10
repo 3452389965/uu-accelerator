@@ -2289,10 +2289,7 @@ final class GameLink {
                     if let d = bridge.read(taskPort: taskPort,
                                            address: address + UInt64(off),
                                            size: UInt64(n)), d.count == n {
-                        d.withUnsafeBytes { src in
-                            base.advanced(by: off).copyMemory(
-                                from: UnsafeRawBufferPointer(rebasing: src))
-                        }
+                        (d as NSData).getBytes(base.advanced(by: off), length: n)
                         got += 1
                     }
                     off += 0x1000
@@ -2510,10 +2507,7 @@ final class GameLink {
                     if let d = bridge.read(taskPort: taskPort,
                                            address: address + UInt64(off),
                                            size: UInt64(n)), d.count == n {
-                        d.withUnsafeBytes { src in
-                            base.advanced(by: off).copyMemory(
-                                from: UnsafeRawBufferPointer(rebasing: src))
-                        }
+                        (d as NSData).getBytes(base.advanced(by: off), length: n)
                         got += 1
                     }
                     off += 0x1000
@@ -2641,9 +2635,7 @@ final class GameLink {
             var ok = false
             if let d = strictRead(bridge, address: va, size: 0x1000), d.count == 0x1000 {
                 page.withUnsafeMutableBytes { dst in
-                    d.withUnsafeBytes { src in
-                        dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: src))
-                    }
+                    (d as NSData).getBytes(dst.baseAddress!, length: 0x1000)
                 }
                 ok = true
             }
