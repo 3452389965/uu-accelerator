@@ -10,7 +10,6 @@
 		C1000000000000000000001 /* UU加速器App.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001 /* UU加速器App.swift */; };
 		C1000000000000000000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000002 /* ContentView.swift */; };
 		C1000000000000000000003 /* GameModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003 /* GameModels.swift */; };
-		C1000000000000000000005 /* KernelBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000006 /* KernelBridge.swift */; };
 		C1000000000000000000010 /* UULog.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000010 /* UULog.swift */; };
 		C1000000000000000000011 /* UUErrors.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000011 /* UUErrors.swift */; };
 		C1000000000000000000012 /* KXPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000012 /* KXPClient.swift */; };
@@ -67,7 +66,6 @@
 		B1000000000000000000001 /* UU加速器App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UU加速器App.swift"; sourceTree = "<group>"; };
 		B1000000000000000000002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ContentView.swift"; sourceTree = "<group>"; };
 		B1000000000000000000003 /* GameModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GameModels.swift"; sourceTree = "<group>"; };
-		B1000000000000000000006 /* KernelBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KernelBridge.swift"; sourceTree = "<group>"; };
 		B1000000000000000000010 /* UULog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UULog.swift"; sourceTree = "<group>"; };
 		B1000000000000000000011 /* UUErrors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UUErrors.swift"; sourceTree = "<group>"; };
 		B1000000000000000000012 /* KXPClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KXPClient.swift"; sourceTree = "<group>"; };
@@ -137,7 +135,6 @@
 				B1000000000000000000001 /* UU加速器App.swift */,
 				B1000000000000000000002 /* ContentView.swift */,
 				B1000000000000000000003 /* GameModels.swift */,
-				B1000000000000000000006 /* KernelBridge.swift */,
 				B1000000000000000000010 /* UULog.swift */,
 				B1000000000000000000011 /* UUErrors.swift */,
 				B1000000000000000000012 /* KXPClient.swift */,
@@ -329,7 +326,6 @@
 				C1000000000000000000001 /* UU加速器App.swift in Sources */,
 				C1000000000000000000002 /* ContentView.swift in Sources */,
 				C1000000000000000000003 /* GameModels.swift in Sources */,
-				C1000000000000000000005 /* KernelBridge.swift in Sources */,
 				C1000000000000000000010 /* UULog.swift in Sources */,
 				C1000000000000000000011 /* UUErrors.swift in Sources */,
 				C1000000000000000000012 /* KXPClient.swift in Sources */,

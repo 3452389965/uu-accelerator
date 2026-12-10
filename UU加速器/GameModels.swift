@@ -83,7 +83,7 @@ protocol ExecutionChainDriving: AnyObject {
 // MARK: - 模拟驱动（当前默认）
 
 /// 用六阶段时序替代原来的单点 0.5s 定时器，让 UI 提前跑在真实状态机上。
-/// 将来接入内核时，换成 KernelChainDriver 即可，AppState 与 UI 无需改动。
+/// 仅 UU_SIMULATE=1 时使用，用于 UI 演示；真实链路走 UUChainDriver。
 final class SimulatedChainDriver: ExecutionChainDriving {
     private var works: [String: [DispatchWorkItem]] = [:]
 
@@ -113,35 +113,6 @@ final class SimulatedChainDriver: ExecutionChainDriving {
     }
 }
 
-// MARK: - 内核桥接协议（预留接口，待 ObjC 桥接目标纳入工程）
-
-/// Objective-C 侧 KXPBridge 需要实现的接口。当前工程尚未引入该桥接目标，
-/// 因此 AppState 默认用 SimulatedChainDriver；桥接就绪后注入 KernelChainDriver 即可。
-protocol KernelBridging: AnyObject {
-    var isAvailable: Bool { get }
-    func bootstrap(game: Game, onStage: @escaping (Game, AccelStage, String?) -> Void)
-    func terminate(game: Game)
-}
-
-/// 真实内核驱动：把六阶段状态机交给 ObjC 侧的 KXPBridge 驱动。
-/// 阶段映射：StartingBackend/KernelReady→bootstrap，InstallingOverlay→挂悬浮层，
-/// LaunchingTargetApp→openURL 拉起游戏，Completed→服务就绪。
-final class KernelChainDriver: ExecutionChainDriving {
-    private let bridge: KernelBridging
-
-    init(bridge: KernelBridging) {
-        self.bridge = bridge
-    }
-
-    func start(game: Game, onStage: @escaping (Game, AccelStage, String?) -> Void) {
-        bridge.bootstrap(game: game, onStage: onStage)
-    }
-
-    func stop(game: Game) {
-        bridge.terminate(game: game)
-    }
-}
-
 // MARK: - 全局状态
 
 final class AppState: ObservableObject {
@@ -163,12 +134,6 @@ final class AppState: ObservableObject {
             self.driver = simulate ? SimulatedChainDriver() : UUChainDriver()
         }
         self.isKernelBacked = (self.driver as? UUChainDriver) != nil
-    }
-
-    /// 注入真实内核驱动；调用后加速按钮改由内核链驱动。
-    func useKernelDriver(_ chainDriver: ExecutionChainDriving) {
-        driver = chainDriver
-        isKernelBacked = true
     }
 
     // MARK: UI 取值（保持原接口，ContentView 无需改动）
