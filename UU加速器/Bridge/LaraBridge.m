@@ -163,6 +163,17 @@ static void uu_seed_kernelcache(void) {
     return uu_pmap_init() ? YES : NO;
 }
 
+/* Swift 侧的 bridge.pmapRead(task:address:size:) 就是这个（NS_SWIFT_NAME）。 */
+- (NSData *)readWithPmapTask:(uint64_t)task address:(uint64_t)address size:(uint64_t)size {
+    if (!uu_pmap_init() || size == 0) return nil;
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)size];
+    if (!data) return nil;
+    uint64_t got = uu_pmap_read(task, address, data.mutableBytes, size);
+    if (got == 0) return nil;
+    data.length = (NSUInteger)got;
+    return data;
+}
+
 - (uint64_t)pmapTranslateTask:(uint64_t)task address:(uint64_t)va {
     if (!uu_pmap_init()) return 0;
     uint64_t pa = 0;
