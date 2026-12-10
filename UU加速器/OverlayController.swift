@@ -2306,7 +2306,7 @@ final class GameLink {
             }
         }
         guard let bundle else {
-            UULOG(.warn, "[UU-GAME]", "smoba.app not found under %@", root)
+            UULOG(.warn, "[UU-GAME]", "smoba.app not found (no UU_SMOBA_BUNDLE, vfs list empty)")
             return
         }
         UULOG(.info, "[UU-GAME]", "smoba bundle=%@", bundle)
