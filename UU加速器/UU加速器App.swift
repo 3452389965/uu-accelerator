@@ -6,6 +6,17 @@ import UIKit
 struct UU加速器App: App {
     init() {
         UULOG(.info, "[UU-APP]", "boot")
+        // debug: UU_TAP=x,y[,delay] -> synthesize one tap after delay seconds
+        if let tap = ProcessInfo.processInfo.environment["UU_TAP"], !tap.isEmpty {
+            let parts = tap.split(separator: ",")
+            if parts.count >= 2, let tx = Double(parts[0]), let ty = Double(parts[1]) {
+                let delay = parts.count >= 3 ? (Double(parts[2]) ?? 12) : 12
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    let ok = AXHIDTapAt(tx, ty)
+                    UULOG(.info, "[UU-TAP]", "inject (%.0f,%.0f) ok=%d", tx, ty, ok ? 1 : 0)
+                }
+            }
+        }
         // 音频 assertion 在加速链完成时启动（UUChainDriver.runChain），
         // 避免未加速时常驻播放；Info.plist 已声明 UIBackgroundModes=audio。
     }

@@ -17,6 +17,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 真机判据统一从 uu.log 拉取，不区分 Swift / ObjC 产出。
 FOUNDATION_EXPORT void AXBridgeLog(NSString *prefix, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
 
+/// 合成一次点击（IOKit digitizer 事件注入）。
+/// x/y 为屏幕像素坐标（竖屏原生方向）。
+FOUNDATION_EXPORT BOOL AXHIDTapAt(double x, double y);
+
 @interface AXHIDTouch : NSObject
 
 + (instancetype)shared;

@@ -25,6 +25,7 @@
 #import "AXHIDTouch.h"
 
 #import <dlfcn.h>
+#import <mach/mach_time.h>
 #import <math.h>
 
 // iOS SDK 不提供 <IOKit/hid/IOHIDEvent.h>（那是 macOS SDK 的头）。
@@ -39,12 +40,21 @@ typedef uint32_t (*AXHIDGetTypeFn)(IOHIDEventRef);
 typedef CFArrayRef (*AXHIDGetChildrenFn)(IOHIDEventRef);
 typedef double (*AXHIDGetFloatFn)(IOHIDEventRef, uint32_t);
 typedef int64_t (*AXHIDGetIntFn)(IOHIDEventRef, uint32_t);
+typedef IOHIDEventRef (*AXHIDCreateDigitizerFn)(CFAllocatorRef, uint64_t, int, uint32_t,
+                                                uint32_t, uint32_t, uint32_t,
+                                                double, double, double, double, double,
+                                                Boolean, Boolean, uint32_t);
+typedef void (*AXHIDDispatchFn)(IOHIDEventSystemClientRef, IOHIDEventRef);
+typedef void (*AXHIDSetIntFn)(IOHIDEventRef, int32_t, int64_t);
 
 static AXHIDCreateClientFn sCreateClient = NULL;
 static AXHIDGetTypeFn      sGetType = NULL;
 static AXHIDGetChildrenFn  sGetChildren = NULL;
 static AXHIDGetFloatFn     sGetFloat = NULL;
 static AXHIDGetIntFn       sGetInt = NULL;
+static AXHIDCreateDigitizerFn sCreateDigitizer = NULL;
+static AXHIDDispatchFn     sDispatch = NULL;
+static AXHIDSetIntFn       sSetInt = NULL;
 
 static BOOL AXHIDResolveIOKit(void) {
     static dispatch_once_t once;
@@ -60,6 +70,9 @@ static BOOL AXHIDResolveIOKit(void) {
         sGetChildren  = (AXHIDGetChildrenFn)dlsym(h, "IOHIDEventGetChildren");
         sGetFloat     = (AXHIDGetFloatFn)dlsym(h, "IOHIDEventGetFloatValue");
         sGetInt       = (AXHIDGetIntFn)dlsym(h, "IOHIDEventGetIntegerValue");
+        sCreateDigitizer = (AXHIDCreateDigitizerFn)dlsym(h, "IOHIDEventCreateDigitizerEvent");
+        sDispatch     = (AXHIDDispatchFn)dlsym(h, "IOHIDEventSystemClientDispatchEvent");
+        sSetInt       = (AXHIDSetIntFn)dlsym(h, "IOHIDEventSetIntegerValue");
         ok = (sCreateClient && sGetType && sGetChildren && sGetFloat && sGetInt);
     });
     return ok;
@@ -351,3 +364,40 @@ static void axhid_callback(uint64_t event, void *ctx, void *a2, void *a3) {
 }
 
 @end
+
+#pragma mark - Synthetic tap injection
+
+BOOL AXHIDTapAt(double x, double y) {
+    if (!AXHIDResolveIOKit()) {
+        AXBridgeLog(@"[UU-TAP]", @"iokit resolve failed");
+        return NO;
+    }
+    if (!sCreateDigitizer || !sDispatch || !sCreateClient) {
+        AXBridgeLog(@"[UU-TAP]", @"symbols missing create=%d dispatch=%d client=%d",
+                    sCreateDigitizer != NULL, sDispatch != NULL, sCreateClient != NULL);
+        return NO;
+    }
+    static IOHIDEventSystemClientRef sTapClient = NULL;
+    if (!sTapClient) {
+        sTapClient = sCreateClient(kCFAllocatorDefault);
+        AXBridgeLog(@"[UU-TAP]", @"tap client=%p", sTapClient);
+    }
+    if (!sTapClient) return NO;
+
+    uint32_t downMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 8);
+    IOHIDEventRef down = sCreateDigitizer(kCFAllocatorDefault, mach_absolute_time(),
+                                          3, 0, 1, downMask, 0,
+                                          x, y, 0, 0, 0, true, true, 0);
+    if (!down) { AXBridgeLog(@"[UU-TAP]", @"down nil"); return NO; }
+    sDispatch(sTapClient, down);
+    CFRelease(down);
+    usleep(70000);
+
+    uint32_t upMask = (1u << 0) | (1u << 2) | (1u << 3);
+    IOHIDEventRef up = sCreateDigitizer(kCFAllocatorDefault, mach_absolute_time(),
+                                        3, 0, 1, upMask, 0,
+                                        x, y, 0, 0, 0, true, false, 0);
+    if (up) { sDispatch(sTapClient, up); CFRelease(up); }
+    AXBridgeLog(@"[UU-TAP]", @"tap (%.1f,%.1f) dispatched", x, y);
+    return YES;
+}
