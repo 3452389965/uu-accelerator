@@ -466,11 +466,40 @@ static uint32_t gForgedOrigBits = 0;
 static id gLayoutMonitor = nil;
 static NSString *gFrontBundle = nil;
 static NSLock *gLayoutLock = nil;
+static CFTimeInterval gLayoutLastLog = 0;
+
+/*
+ * 读一次 currentLayout，取 level 最大的元素。
+ * FBS 的 transitionHandler 只在「布局变化」时回调：App 冷启动那次前台切换
+ * 发生在 monitor 创建之前，之后如果没人再切前台，handler 一次都不会进，
+ * gFrontBundle 就永远是 nil（11:25 真机：只有 "layout: monitor started"，
+ * 之后 raw=nil 到底）。所以必须主动轮询 currentLayout，不能只等回调。
+ */
+static NSString *uu_layout_read(id monitor, NSUInteger *countOut) {
+    if (!monitor) return nil;
+    id layout = ((id (*)(id, SEL))objc_msgSend)(monitor, NSSelectorFromString(@"currentLayout"));
+    if (!layout) return nil;
+    NSArray *elements = ((id (*)(id, SEL))objc_msgSend)(layout, NSSelectorFromString(@"elements"));
+    if (![elements isKindOfClass:[NSArray class]]) return nil;
+    if (countOut) *countOut = elements.count;
+    NSString *best = nil;
+    double bestLevel = -1e9;
+    for (id el in elements) {
+        NSString *bid = ((id (*)(id, SEL))objc_msgSend)(el, NSSelectorFromString(@"bundleIdentifier"));
+        if (![bid isKindOfClass:[NSString class]] || bid.length == 0) continue;
+        double lv = ((double (*)(id, SEL))objc_msgSend)(el, NSSelectorFromString(@"level"));
+        if (!best || lv >= bestLevel) { best = bid; bestLevel = lv; }
+    }
+    return best;
+}
 
 + (void)uu_startLayoutMonitor {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         gLayoutLock = [NSLock new];
+        // FBSDisplayLayoutMonitor 在主线程创建最稳（SpringBoard 自己也是主线程用），
+        // 创建过程是异步的，首次查询可能还拿不到，后面轮询会补上。
+        dispatch_async(dispatch_get_main_queue(), ^{
         Class cfgCls = NSClassFromString(@"FBSDisplayLayoutMonitorConfiguration");
         Class monCls = NSClassFromString(@"FBSDisplayLayoutMonitor");
         if (!cfgCls || !monCls) {
@@ -483,21 +512,18 @@ static NSLock *gLayoutLock = nil;
             uu_trace("layout: config nil");
             return;
         }
-        void (^handler)(id, id) = ^(id monitor, id ctx) {
+        // 真实签名是 void (^)(FBSDisplayLayoutTransitionContext *)，
+        // 多声明一个参数不会崩（第二个参数是垃圾但不读），这里按单参数写死。
+        void (^handler)(id) = ^(id monitor) {
             @try {
-                id layout = ((id (*)(id, SEL))objc_msgSend)(monitor, NSSelectorFromString(@"currentLayout"));
-                NSArray *elements = ((id (*)(id, SEL))objc_msgSend)(layout, NSSelectorFromString(@"elements"));
-                NSString *best = nil;
-                double bestLevel = -1e9;
-                for (id el in elements) {
-                    NSString *bid = ((id (*)(id, SEL))objc_msgSend)(el, NSSelectorFromString(@"bundleIdentifier"));
-                    if (![bid isKindOfClass:[NSString class]] || bid.length == 0) continue;
-                    double lv = ((double (*)(id, SEL))objc_msgSend)(el, NSSelectorFromString(@"level"));
-                    if (!best || lv >= bestLevel) { best = bid; bestLevel = lv; }
-                }
+                NSUInteger n = 0;
+                NSString *best = uu_layout_read(monitor, &n);
                 [gLayoutLock lock];
                 gFrontBundle = [best copy];
                 [gLayoutLock unlock];
+                NSString *msg = [NSString stringWithFormat:@"layout: cb n=%lu best=%@",
+                                 (unsigned long)n, best ?: @"nil"];
+                uu_trace(msg.UTF8String);
             } @catch (NSException *e) {
                 uu_trace("layout: handler exception");
             }
@@ -505,12 +531,39 @@ static NSLock *gLayoutLock = nil;
         ((void (*)(id, SEL, id))objc_msgSend)(cfg, NSSelectorFromString(@"setTransitionHandler:"), handler);
         gLayoutMonitor = ((id (*)(id, SEL, id))objc_msgSend)(monCls,
                             NSSelectorFromString(@"monitorWithConfiguration:"), cfg);
-        uu_trace(gLayoutMonitor ? "layout: monitor started" : "layout: monitor nil");
+        // 创建后立刻读一次，不等回调。
+        NSUInteger n = 0;
+        NSString *first = uu_layout_read(gLayoutMonitor, &n);
+        if (first.length) {
+            [gLayoutLock lock];
+            gFrontBundle = [first copy];
+            [gLayoutLock unlock];
+        }
+        NSString *msg = [NSString stringWithFormat:@"layout: monitor %@ n=%lu best=%@",
+                         gLayoutMonitor ? @"started" : @"nil",
+                         (unsigned long)n, first ?: @"nil"];
+        uu_trace(msg.UTF8String);
+        });
     });
 }
 
 + (NSString *)uu_frontBundleFromLayout {
     if (!gLayoutLock) return nil;
+    // 主动轮询：每次闸门查询都读一次 currentLayout，2s 落一条诊断。
+    NSUInteger n = 0;
+    NSString *best = uu_layout_read(gLayoutMonitor, &n);
+    if (best.length) {
+        [gLayoutLock lock];
+        gFrontBundle = [best copy];
+        [gLayoutLock unlock];
+    }
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - gLayoutLastLog > 2.0) {
+        gLayoutLastLog = now;
+        NSString *msg = [NSString stringWithFormat:@"layout: poll n=%lu best=%@",
+                         (unsigned long)n, best ?: @"nil"];
+        uu_trace(msg.UTF8String);
+    }
     [gLayoutLock lock];
     NSString *s = gFrontBundle;
     [gLayoutLock unlock];

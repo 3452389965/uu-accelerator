@@ -61,6 +61,8 @@ final class OverlayController {
     private var _tickLogTick = 0
     private var _drawFrames = 0
     private var _lastDrawPushAt: TimeInterval = 0
+    /// 端口接近上限时暂停 RemoteCall 往返（兜底，根因在 pac.m）。
+    private var _portPressure = false
     private var _lastToggleAt: TimeInterval = 0
     private var _panelDemoScheduled = false
     private var _respringRecoveries = 0
@@ -444,7 +446,16 @@ final class OverlayController {
         // UIPanGestureRecognizer.state。30ms 一次会在游戏转场/SpringBoard 忙时
         // 把 rcQueue 堵死（19:01 真机：18:59:40 之后 115s 没有任何 tick 日志，
         // 绘制闸门一次都没跑到）。降到 10Hz，触摸判定仍然够用。
-        if _pollTick % 3 == 0 { overlay?.poll() }
+        // 端口压力阀：接近 131072 上限时停掉所有 RemoteCall 往返，保住进程。
+        // 泄漏根因已定位到 pac.m 的 thread_create（每次 remotepac 漏一个
+        // thread port），这里只是兜底，不替代修复。
+        if _pollTick % 30 == 0 {
+            _portPressure = portCount() > 110000
+            if _portPressure {
+                UULOG(.error, "[UU-PORT]", "pressure ports=%d suspend remote calls", portCount())
+            }
+        }
+        if _pollTick % 3 == 0, !_portPressure { overlay?.poll() }
 
         // 绘制配置/贴图同步：poll 每 30ms 一次，每 6 次（≈180ms）推一帧。
         // 连续推流而不是「等开关变化」——开关不变时贴图里的实体位置仍在变，
@@ -461,7 +472,7 @@ final class OverlayController {
             GameLink.shared.probe()
         }
         if _pollTick % 12 == 0 {
-            syncDraw(force: false)
+            if !_portPressure { syncDraw(force: false) }
         }
         // 存活心跳：App 退后台后如果被系统挂起，这条日志会断，用来区分
         // 「绘制没数据」和「进程根本没在跑」。
@@ -476,6 +487,7 @@ final class OverlayController {
         UULOG(.info, "[UU-TICK]", "alive inGame=%d bits=0x%08x frames=%d ports=%d uni=0x%llx md=0x%llx",
               _lastInGame ? 1 : 0, bits, _drawFrames, portCount(),
               GameLink.shared.unityBase, GameLink.shared.metadataVA)
+        UULOG(.info, "[UU-PORT]", "now=%d pressure=%d", portCount(), _portPressure ? 1 : 0)
     }
 
     /// Mach 端口名数量：RemoteCall 每次往返都会碰端口，泄漏时这条曲线会单调上升。
@@ -2548,8 +2560,15 @@ enum GameForeground {
     /// 只认原始前台 bundle。取不到时默认 false —— 不能用「进程存在」兜底，
     /// 否则用户退回桌面、游戏被挂起但进程还在，绘制会挂到桌面上。
     static func isTargetFrontmost(raw: String?, bundle: String?, proc: String?) -> Bool {
-        guard let raw, !raw.isEmpty, let bundle, !bundle.isEmpty else { return false }
-        if raw == bundle { return true }
+        guard let raw, !raw.isEmpty else { return false }
+        // bundle 允许写成逗号分隔的多值：同一款游戏在不同渠道/版本下 bundle id
+        // 不一样（王者荣耀本机是 com.tencent.smoba，App Store 版是
+        // com.tencent.tmgp.sgame），只认一个值会让闸门永远打不开。
+        if let bundle, !bundle.isEmpty {
+            for one in bundle.split(separator: ",") {
+                if raw == one.trimmingCharacters(in: .whitespaces) { return true }
+            }
+        }
         // 少数系统版本返回的是 display name / 进程名，按进程名再比一次。
         if let proc, !proc.isEmpty, raw == proc { return true }
         return false

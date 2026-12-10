@@ -40,7 +40,7 @@
 	<key>UUTargetBundles</key>
 	<dict>
 		<key>wzry</key>
-		<string>com.tencent.tmgp.sgame</string>
+		<string>com.tencent.smoba,com.tencent.tmgp.sgame</string>
 		<key>hpjy</key>
 		<string>com.tencent.tmgp.pubgmhd</string>
 		<key>sjxd</key>
