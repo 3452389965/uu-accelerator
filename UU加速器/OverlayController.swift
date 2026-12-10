@@ -2100,6 +2100,7 @@ final class GameLink {
     private var lastCpuLog: TimeInterval = 0
     private var lastMagicScan: TimeInterval = 0
     private var pmapLogged = false
+    private var pmapLogged2 = false
 
     // 扫描专用串行队列。mach_vm_read_overwrite 读一个已被压缩的后台进程
     // 页面时会一直等 page-in（14:13 实测卡了三分钟以上），跑在主线程就是
@@ -2127,7 +2128,9 @@ final class GameLink {
         }
         // UU 自己在前台 = 游戏在后台，页大概率被压缩，读它就是拿阻塞换数据。
         // 直接跳过，等用户切回游戏（UU 转后台）再扫。
-        if !force && UIApplication.shared.applicationState == .active {
+        // pmap 就绪时前台也扫：physical_read 只读页表，不等目标 page-in、不写 vm_map。
+        if !force && UIApplication.shared.applicationState == .active
+            && !KernelManager.shared.laraBridge.pmapReady() {
             return
         }
         let now = Date().timeIntervalSince1970
@@ -2155,6 +2158,10 @@ final class GameLink {
         }
         if task == 0 { task = bridge.task(forProcess: proc) }
         guard task != 0 else { return }
+        if !pmapLogged && bridge.pmapReady() {
+            pmapLogged = true
+            UULOG(.info, "[UU-PMAP]", "%@", bridge.pmapDescribe())
+        }
 
         // 伪造 task port 与 attach 解耦：模块扫描、metadata 读、实体读都优先走它
         // （mach_vm_read_overwrite 不会像 copyRemotePage 那样每次 patch 内核 vmmapentry）。
@@ -2189,9 +2196,8 @@ final class GameLink {
             }
         }
         attached = unityBase != 0
-        if attached && !pmapLogged {
-            pmapLogged = true
-            UULOG(.info, "[UU-PMAP]", "%@", bridge.pmapDescribe())
+        if attached && !pmapLogged2 {
+            pmapLogged2 = true
             let pa = bridge.pmapTranslate(task: task, address: unityBase)
             UULOG(.info, "[UU-PMAP]", "unity va=0x%llx pa=0x%llx", unityBase, pa)
         }
@@ -2342,6 +2348,8 @@ final class GameLink {
             }
             return (ok && got > 0) ? out : nil
         }
+        // 最后手段：vmmapremotepage 会写内核 vmmapentry，只在显式 UU_SCAN_ALL=1 时允许。
+        guard ProcessInfo.processInfo.environment["UU_SCAN_ALL"] == "1" else { return nil }
         var out = Data(count: size)
         var got = 0
         let ok: Bool = out.withUnsafeMutableBytes { buf -> Bool in
