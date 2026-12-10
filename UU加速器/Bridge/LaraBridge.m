@@ -16,6 +16,7 @@
  * 需要自己声明（与 KXP.m / KernelPrimitives.m 同做法）。 */
 #import <fcntl.h>
 #import <unistd.h>
+#import <sys/sysctl.h>
 #import <objc/message.h>
 
 /*
@@ -180,26 +181,111 @@ static void uu_seed_kernelcache(void) {
 }
 
 - (NSString *)pmapDescribe {
-    char buf[2048];
+    char buf[4096];
     uu_pmap_describe(buf, sizeof(buf));
     return [NSString stringWithUTF8String:buf] ?: @"";
 }
 
 #pragma mark - AX 式进程/任务定位
 
+/* AX 式进程定位：先用 sysctl(KERN_PROC_ALL) 拿 pid（AXOverlay.m:35-49 同款，
+   沙盒内可用），再用 p_list 自遍历把 pid 换成 proc；名字直查只做兜底，
+   且必须过 pid + p_comm 双向校验。
+   v29~v31 就是少了这道校验：proc_find_by_name 返回的地址被直接当 proc，
+   task 只有 34 个 region（真 smoba 1184 个），走表自然全 miss。 */
+
+typedef struct { char data[40]; } uu_pname_t;
+extern uu_pname_t proc_get_p_name(uint64_t proc);
+
+static void uu_logf(const char *fmt, ...) {
+    char b[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    uu_ds_log(b);
+}
+
+static pid_t uu_pid_for_name(const char *name) {
+    if (!name || !name[0]) return 0;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) return 0;
+    void *buf = malloc(size);
+    if (!buf) return 0;
+    if (sysctl(mib, 4, buf, &size, NULL, 0) != 0) { free(buf); return 0; }
+    pid_t self = getpid(), found = 0;
+    struct kinfo_proc *procs = (struct kinfo_proc *)buf;
+    size_t count = size / sizeof(struct kinfo_proc);
+    for (size_t k = 0; k < count; k++) {
+        const char *pn = procs[k].kp_proc.p_comm;
+        size_t cl = strnlen(pn, MAXCOMLEN);
+        if (cl == 0 || strncmp(pn, name, cl) != 0) continue;
+        pid_t pid = procs[k].kp_proc.p_pid;
+        if (pid <= 0 || pid == self) continue;
+        found = pid;
+        break;
+    }
+    free(buf);
+    return found;
+}
+
+/* 校验候选 proc：pid 必须等于期望值（want>0 时）、p_comm 必须匹配、
+   且不能是自己。任一不满足即判为垃圾地址。 */
+static BOOL uu_proc_ident_ok(uint64_t proc, const char *name, pid_t want,
+                             pid_t *out_pid, char *out_name, size_t cap) {
+    if (!proc || !ds_isvalid(proc)) return NO;
+    uint32_t pid_off = off_proc_p_pid ? off_proc_p_pid : 0x60;
+    pid_t pid = (pid_t)ds_kread32(proc + pid_off);
+    if (out_pid) *out_pid = pid;
+    uu_pname_t w = proc_get_p_name(proc);
+    if (out_name && cap) strlcpy(out_name, w.data, cap);
+    if (pid <= 0 || pid > 0x10000 || pid == getpid()) return NO;
+    /* pid 是强证据：want 命中即接受；名字只做日志，避免 p_name 偏移
+       在 18.1 上不可靠时把正确 proc 也拒掉。 */
+    if (want > 0) return pid == want ? YES : NO;
+    if (!name || !name[0]) return YES;
+    size_t cl = strnlen(name, MAXCOMLEN);
+    if (cl == 0) return YES;
+    return strncmp(w.data, name, cl) == 0 ? YES : NO;
+}
+
 - (uint64_t)findProcessNamed:(NSString *)name {
     if (!ds_is_ready() || name.length == 0) return 0;
+    const char *cname = name.UTF8String;
+    pid_t want = uu_pid_for_name(cname);
+    pid_t got = 0;
+    char gname[40] = {0};
 
-    uint64_t p = proc_find_by_name(name.UTF8String);
-    if (p) return p;
+    if (want > 0) {
+        uint64_t p = uu_proc_find_by_pid_selflist(want);
+        if (uu_proc_ident_ok(p, cname, want, &got, gname, sizeof(gname))) {
+            uu_logf("[UU-PROC] name=%s want=%d src=pid-list proc=0x%llx pid=%d comm=%s",
+                    cname, want, p, got, gname);
+            return p;
+        }
+        uu_logf("[UU-PROC] pid-list rejected want=%d cand=0x%llx pid=%d comm=%s",
+                want, p, got, gname);
+    } else {
+        uu_logf("[UU-PROC] sysctl miss name=%s", cname);
+    }
 
-    /* iOS 18.1 / iPhone16,1 上 allproc/kernproc 的 XPF 偏移未解析，
-     * lara 原版 proc_find_by_name 只剩失效的 fallback 地址。
-     * 这里用 mach_port_kobject(thread_self) 拿 thread → thread_ro → proc，
-     * 沿 proc p_list 遍历，完全绕开 kernproc/allproc。 */
-    p = uu_proc_find_by_name_selflist(name.UTF8String);
-    uu_trace(p ? "bridge: self-list proc found" : "bridge: self-list proc miss");
-    return p;
+    uint64_t p = proc_find_by_name(cname);
+    if (uu_proc_ident_ok(p, cname, want, &got, gname, sizeof(gname))) {
+        uu_logf("[UU-PROC] name=%s want=%d src=name-direct proc=0x%llx pid=%d comm=%s",
+                cname, want, p, got, gname);
+        return p;
+    }
+    uu_logf("[UU-PROC] name-direct rejected cand=0x%llx pid=%d comm=%s", p, got, gname);
+
+    p = uu_proc_find_by_name_selflist(cname);
+    if (uu_proc_ident_ok(p, cname, want, &got, gname, sizeof(gname))) {
+        uu_logf("[UU-PROC] name=%s want=%d src=self-list proc=0x%llx pid=%d comm=%s",
+                cname, want, p, got, gname);
+        return p;
+    }
+    uu_logf("[UU-PROC] self-list rejected cand=0x%llx pid=%d comm=%s", p, got, gname);
+    return 0;
 }
 
 - (uint64_t)taskForProcess:(uint64_t)proc {
