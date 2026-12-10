@@ -386,14 +386,22 @@ static BOOL uu_proc_ident_ok(uint64_t proc, const char *name, pid_t want,
     if (!map) return @[];
 
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:512];
+    __block uint32_t total = 0, subs = 0, kern = 0;
     vmmapiterateentries(map, ^(uint64_t start, uint64_t end, uint64_t entry, BOOL *stop) {
+        total++;
         if (out.count >= 4096) { *stop = YES; return; }
         if (end <= start) return;
         struct vmmapentry ve = {0};
         ds_kreadbuf(entry, &ve, sizeof(ve));
-        if (ve.is_sub_map || ve.vme_kernel_object) return;
+        if (ve.is_sub_map) { subs++; return; }
+        if (ve.vme_kernel_object) { kern++; return; }
         [out addObject:@{ @"start": @(start), @"end": @(end), @"prot": @(ve.protection) }];
     });
+    /* nentries / 子图 / 内核对象三条计数：判断「34 个 region」是目标真这么小，
+       还是子图里的条目没被展开。字段来源 vm.h struct vmmapentry（AX 同款）。 */
+    uint32_t nentries = vmmapheadergetnentries(vmmapgetheader(map));
+    uu_logf("[UU-GAME] vmmap nentries=%u iter=%u leaf=%lu sub=%u kern=%u",
+            nentries, total, (unsigned long)out.count, subs, kern);
     return out;
 }
 
