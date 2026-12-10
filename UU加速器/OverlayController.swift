@@ -2097,6 +2097,7 @@ final class GameLink {
     private var logged = false
     private var metadataFileSize: UInt64 = 0
     private var lastVfsLog: TimeInterval = 0
+    private var lastCpuLog: TimeInterval = 0
 
     private init() {}
 
@@ -2175,6 +2176,8 @@ final class GameLink {
         regionCount = regions.count
         var scanned = 0, readOK = 0, magicOK = 0
         var samples: [String] = []
+        var dylibs: [String] = []
+        var mainCount = 0
         for r in regions {
             guard let start = r["start"]?.uint64Value,
                   let prot = r["prot"]?.intValue else { continue }
@@ -2191,6 +2194,8 @@ final class GameLink {
                 samples.append(String(format: "0x%llx:m=%08x", start, magic))
             }
             guard magic == 0xfeedfacf else { continue }
+            let filetype: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: 12, as: UInt32.self) }
+            if filetype == 2 { mainCount += 1 }
             let ncmds: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: 16, as: UInt32.self) }
             let sizeofcmds: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: 20, as: UInt32.self) }
             let limit = min(Int(sizeofcmds) + 32, d.count)
@@ -2204,19 +2209,24 @@ final class GameLink {
                     let nameOff: UInt32 = d.withUnsafeBytes { $0.load(fromByteOffset: off + 8, as: UInt32.self) }
                     if nameOff >= 8 && nameOff < size {
                         let s = d.subdata(in: (off + Int(nameOff))..<(off + Int(size)))
-                        if let name = String(data: s, encoding: .utf8), name.contains("UnityFramework") {
-                            UULOG(.info, "[UU-GAME]", "unity base=0x%llx scanned=%d/%d all=%d",
-                                  start, scanned, regions.count, includeAll ? 1 : 0)
-                            return start
+                        if var name = String(data: s, encoding: .utf8) {
+                            if let z = name.firstIndex(of: "\0") { name = String(name[..<z]) }
+                            let short = (name as NSString).lastPathComponent
+                            if dylibs.count < 40, !short.isEmpty { dylibs.append(short) }
+                            if name.contains("UnityFramework") {
+                                UULOG(.info, "[UU-GAME]", "unity base=0x%llx scanned=%d/%d all=%d",
+                                      start, scanned, regions.count, includeAll ? 1 : 0)
+                                return start
+                            }
                         }
                     }
                 }
                 off += Int(size)
             }
         }
-        UULOG(.info, "[UU-GAME]", "unity scan r-x=%d readOK=%d magicOK=%d regions=%d all=%d %@",
-              scanned, readOK, magicOK, regions.count, includeAll ? 1 : 0,
-              samples.joined(separator: ","))
+        UULOG(.info, "[UU-GAME]", "unity scan r-x=%d readOK=%d magicOK=%d regions=%d all=%d main=%d dylibs=%d [%@] %@",
+              scanned, readOK, magicOK, regions.count, includeAll ? 1 : 0, mainCount, dylibs.count,
+              dylibs.joined(separator: ","), samples.joined(separator: ","))
         return 0
     }
 
@@ -2586,7 +2596,14 @@ final class GameLink {
                 task_info(task_port_t(taskPort), task_flavor_t(TASK_BASIC_INFO), q, &count)
             }
         }
-        guard kr == KERN_SUCCESS else { return 0 }
+        guard kr == KERN_SUCCESS else {
+            let now = Date().timeIntervalSince1970
+            if now - lastCpuLog > 10 {
+                lastCpuLog = now
+                UULOG(.warn, "[UU-GAME]", "cpu task_info failed kr=%d port=%u", kr, taskPort)
+            }
+            return 0
+        }
         let sec = UInt64(max(0, info.user_time.seconds)) + UInt64(max(0, info.system_time.seconds))
         let usec = UInt64(max(0, info.user_time.microseconds)) + UInt64(max(0, info.system_time.microseconds))
         return sec * 1_000_000 + usec

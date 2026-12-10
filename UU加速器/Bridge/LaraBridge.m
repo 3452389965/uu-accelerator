@@ -41,6 +41,13 @@ static void uu_ds_progress(double progress) {
     if (handler) handler(progress);
 }
 
+/* vfs �� klog �յ� boot.trace��resolve/listdir ʧ��ʱ���ܿ���һ��·��
+ * ����������ĸ��������� "not in ncache"�� */
+static void uu_vfs_klog(const char *message) {
+    if (!message) return;
+    uu_trace(message);
+}
+
 /*
  * 首次启动把 bundle 里的 kernelcache（IMG4/DER）复制到 Documents/kernelcache。
  * 原因：offsets.m 的 kcpath() 只认 Documents/kernelcache，而 Wi-Fi 下
@@ -315,6 +322,7 @@ static void uu_seed_kernelcache(void) {
     lastTry = now;
     attempts++;
     if (!ds_is_ready()) return NO;
+    vfs_setlogcallback(uu_vfs_klog);
     int rc = vfs_init();
     ready = (rc == 0) && vfs_isready();
     uu_trace(ready ? "bridge: vfs ready" : "bridge: vfs init failed (will retry)");
@@ -342,6 +350,20 @@ static void uu_seed_kernelcache(void) {
     if (![self prepareVFS] || from.length == 0 || to.length == 0) return NO;
 
     uint64_t fromVnode = vfs_resolve_vnode(from.UTF8String);
+    if (!fromVnode) {
+        /* /private/var �� /var �� firmlink ��name cache ��ֻ��һ��
+         * ���⣬����ǰ׺���ԣ� */
+        NSString *alt = nil;
+        if ([from hasPrefix:@"/private/var/"]) {
+            alt = [from substringFromIndex:8];              /* -> /var/... */
+        } else if ([from hasPrefix:@"/var/"]) {
+            alt = [@"/private" stringByAppendingString:from];
+        }
+        if (alt.length) {
+            fromVnode = vfs_resolve_vnode(alt.UTF8String);
+            if (fromVnode) uu_trace("bridge: vfs resolve via alt prefix ok");
+        }
+    }
     if (!fromVnode) {
         uu_trace("bridge: vfs resolve from failed");
         return NO;
