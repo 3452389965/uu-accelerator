@@ -484,6 +484,15 @@ static uint32_t gForgedOrigBits = 0;
     kern_return_t kr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port);
     if (kr != KERN_SUCCESS) return 0;
 
+    // mach_vm_read_overwrite / task_info 的端口参数按 COPY_SEND 取权，
+    // 只有 receive right 时 ip_srights == 0，转换直接返回
+    // MACH_SEND_INVALID_DEST（0x10000003，13:21 那次 readOK=0 就是它）。
+    // 先在同一 name 上补一个 MAKE_SEND，把 ip_srights 抬到 1，再伪造 kobject。
+    kern_return_t sr = mach_port_insert_right(mach_task_self(), port, port,
+                                              MACH_MSG_TYPE_MAKE_SEND);
+    uu_trace(sr == KERN_SUCCESS ? "bridge: task port send right ok"
+                                : "bridge: task port send right FAILED");
+
     uint64_t ipc = task_get_ipc_port_object(task_self(), port);
     if (!ipc) {
         mach_port_deallocate(mach_task_self(), port);
@@ -513,6 +522,15 @@ static uint32_t gForgedOrigBits = 0;
                                               (mach_vm_address_t)(uintptr_t)buf,
                                               &out);
     if (kr != KERN_SUCCESS) {
+        static int logged = 0;
+        if (!logged) {
+            logged = 1;
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "bridge: task port read failed kr=0x%x addr=0x%llx size=0x%llx",
+                     kr, (unsigned long long)address, (unsigned long long)size);
+            uu_trace(line);
+        }
         free(buf);
         return nil;
     }
@@ -529,6 +547,7 @@ static uint32_t gForgedOrigBits = 0;
         gForgedIPC = 0;
     }
     mach_port_deallocate(mach_task_self(), (mach_port_t)port);
+    mach_port_destroy(mach_task_self(), (mach_port_t)port);
 }
 
 #pragma mark - 前台 App 监视（FrontBoardServices）

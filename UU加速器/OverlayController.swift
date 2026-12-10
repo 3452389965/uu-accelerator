@@ -2153,7 +2153,11 @@ final class GameLink {
                 }
             }
             // r-x 过滤可能被 prot 字段误读挡掉，30s 补一次全区间扫描。
-            if unityBase == 0 && now - lastFullScan >= 30.0 {
+            // 全量扫描（1200+ region）每轮都要给每个 vmmapentry 走一次
+            // vmmapremotepage，游戏加载期就是拿它和 mmap/munmap 赛跑。
+            // 默认关，只有显式 UU_SCAN_ALL=1 才跑。
+            if unityBase == 0 && now - lastFullScan >= 30.0,
+               ProcessInfo.processInfo.environment["UU_SCAN_ALL"] == "1" {
                 lastFullScan = now
                 unityBase = findUnityBase(bridge, includeAll: true)
             }
@@ -2252,14 +2256,16 @@ final class GameLink {
     /// Il2CppGlobalMetadataHeader: sanity=0xFAB11BAF, version 16..40。
     private func locateMetadataByMagic(_ bridge: LaraBridge) {
         let now = Date().timeIntervalSince1970
-        if now - lastMagicScan < 15 { return }
+        if now - lastMagicScan < 60 { return }
         lastMagicScan = now
         let regions = bridge.regions(forTask: task)
         for r in regions {
             guard let s = r["start"]?.uint64Value,
                   let e = r["end"]?.uint64Value, e > s else { continue }
             let sz = e - s
-            if sz < 0x10000 || sz > 0x20000000 { continue }
+            // global-metadata.dat 是 30~80MB 的 mmap，只在这个尺寸段里找，
+            // 别把 1200 个区全扫一遍（每页一次 vmmapremotepage）。
+            if sz < 0x800000 || sz > 0x10000000 { continue }
             guard let d = strictRead(bridge, address: s, size: 0x1000), d.count >= 0x40 else { continue }
             let sanity = d.withUnsafeBytes { $0.load(as: UInt32.self) }
             guard sanity == 0xFAB11BAF else { continue }
