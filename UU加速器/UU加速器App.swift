@@ -6,14 +6,17 @@ import UIKit
 struct UU加速器App: App {
     init() {
         UULOG(.info, "[UU-APP]", "boot")
-        // debug: UU_TAP=x,y[,delay] -> synthesize one tap after delay seconds
+        // debug: UU_TAP="x,y,delay[;x,y,delay...]" -> synthesize taps at given delays
         if let tap = ProcessInfo.processInfo.environment["UU_TAP"], !tap.isEmpty {
-            let parts = tap.split(separator: ",")
-            if parts.count >= 2, let tx = Double(parts[0]), let ty = Double(parts[1]) {
-                let delay = parts.count >= 3 ? (Double(parts[2]) ?? 12) : 12
+            for item in tap.split(separator: ";") {
+                let parts = item.split(separator: ",")
+                guard parts.count >= 3,
+                      let tx = Double(parts[0]), let ty = Double(parts[1]),
+                      let delay = Double(parts[2]) else { continue }
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                     let ok = AXHIDTapAt(tx, ty)
-                    UULOG(.info, "[UU-TAP]", "inject (%.0f,%.0f) ok=%d", tx, ty, ok ? 1 : 0)
+                    UULOG(.info, "[UU-TAP]", "inject (%.0f,%.0f) ok=%d at %.0fs",
+                          tx, ty, ok ? 1 : 0, delay)
                 }
             }
         }
