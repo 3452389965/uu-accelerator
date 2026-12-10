@@ -180,7 +180,7 @@ static void uu_seed_kernelcache(void) {
 }
 
 - (NSString *)pmapDescribe {
-    char buf[512];
+    char buf[2048];
     uu_pmap_describe(buf, sizeof(buf));
     return [NSString stringWithUTF8String:buf] ?: @"";
 }

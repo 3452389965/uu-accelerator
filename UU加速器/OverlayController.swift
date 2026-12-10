@@ -2102,6 +2102,7 @@ final class GameLink {
     private var lastMagicScan: TimeInterval = 0
     private var pmapLogged = false
     private var pmapLogged2 = false
+    private var pmapDiagCount = 0
 
     // 扫描专用串行队列。模块扫描要走上千次 pmap 走表，放主线程会拖慢心跳和
     // poll；读路径本身不再有 page-in 等待（AX physical_read 只读页表与 papt 窗口）。
@@ -2280,6 +2281,10 @@ final class GameLink {
         UULOG(.info, "[UU-GAME]", "unity scan r-x=%d readOK=%d magicOK=%d regions=%d all=%d main=%d dylibs=%d [%@] %@",
               scanned, readOK, magicOK, regions.count, includeAll ? 1 : 0, mainCount, dylibs.count,
               dylibs.joined(separator: ","), samples.joined(separator: ","))
+        if readOK == 0 && scanned > 0 && pmapDiagCount < 3 {
+            pmapDiagCount += 1
+            UULOG(.info, "[UU-PMAP-DIAG]", "%@", bridge.pmapDescribe())
+        }
         return 0
     }
 
