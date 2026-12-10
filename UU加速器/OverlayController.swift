@@ -2103,6 +2103,7 @@ final class GameLink {
     private var pmapLogged = false
     private var pmapLogged2 = false
     private var pmapDiagCount = 0
+    private var regionDumpLogged = false
 
     // 扫描专用串行队列。模块扫描要走上千次 pmap 走表，放主线程会拖慢心跳和
     // poll；读路径本身不再有 page-in 等待（AX physical_read 只读页表与 papt 窗口）。
@@ -2223,6 +2224,16 @@ final class GameLink {
     private func findUnityBase(_ bridge: LaraBridge, includeAll: Bool = false) -> UInt64 {
         let regions = bridge.regions(forTask: task)
         regionCount = regions.count
+        if !regionDumpLogged {
+            regionDumpLogged = true
+            let head = regions.prefix(8).map { r -> String in
+                let s = r["start"]?.uint64Value ?? 0
+                let e = r["end"]?.uint64Value ?? 0
+                let p = r["prot"]?.intValue ?? 0
+                return String(format: "0x%llx-0x%llx/p%d", s, e, p)
+            }.joined(separator: ",")
+            UULOG(.info, "[UU-GAME]", "regions head n=%d [%@]", regions.count, head)
+        }
         var scanned = 0, readOK = 0, magicOK = 0
         var samples: [String] = []
         var dylibs: [String] = []
@@ -2283,7 +2294,7 @@ final class GameLink {
               dylibs.joined(separator: ","), samples.joined(separator: ","))
         if readOK == 0 && scanned > 0 && pmapDiagCount < 3 {
             pmapDiagCount += 1
-            UULOG(.info, "[UU-PMAP-DIAG]", "%@", bridge.pmapDescribe())
+            UULOG(.info, "[UU-PMAP-DIAG]", "%@", bridge.pmapDescribeTask(task))
         }
         return 0
     }

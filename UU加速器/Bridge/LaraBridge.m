@@ -186,6 +186,13 @@ static void uu_seed_kernelcache(void) {
     return [NSString stringWithUTF8String:buf] ?: @"";
 }
 
+/* 带目标 task 的现场：ranges + 自检 + pmap 前 96 字节原始字。 */
+- (NSString *)pmapDescribeTask:(uint64_t)task {
+    char buf[8192];
+    uu_pmap_describe_task(task, buf, sizeof(buf));
+    return [NSString stringWithUTF8String:buf] ?: @"";
+}
+
 #pragma mark - AX 式进程/任务定位
 
 /* AX 式进程定位：先用 sysctl(KERN_PROC_ALL) 拿 pid（AXOverlay.m:35-49 同款，

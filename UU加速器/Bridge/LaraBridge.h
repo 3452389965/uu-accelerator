@@ -65,6 +65,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (uint64_t)pmapTranslateTask:(uint64_t)task address:(uint64_t)va
     NS_SWIFT_NAME(pmapTranslate(task:address:));
 - (NSString *)pmapDescribe;
+- (NSString *)pmapDescribeTask:(uint64_t)task;
 
 /// 伪造 task port 仅保留给 task_info 侧的 CPU 计时查询，不参与任何内存读。
 - (uint32_t)createTaskPortForTask:(uint64_t)task NS_SWIFT_NAME(createTaskPort(forTask:));
