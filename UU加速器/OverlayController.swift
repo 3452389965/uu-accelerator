@@ -2098,6 +2098,7 @@ final class GameLink {
     private var metadataFileSize: UInt64 = 0
     private var lastVfsLog: TimeInterval = 0
     private var lastCpuLog: TimeInterval = 0
+    private var lastMagicScan: TimeInterval = 0
 
     private init() {}
 
@@ -2144,6 +2145,13 @@ final class GameLink {
         if unityBase == 0 && now - lastModuleTry >= 6.0 {
             lastModuleTry = now
             unityBase = findUnityBase(bridge)
+            if unityBase == 0 {
+                let alt = bridge.findModuleBaseInTask(task, matching: "UnityFramework")
+                if alt != 0 {
+                    unityBase = alt
+                    UULOG(.info, "[UU-GAME]", "unity base via vmmap scan=0x%llx", alt)
+                }
+            }
             // r-x 过滤可能被 prot 字段误读挡掉，30s 补一次全区间扫描。
             if unityBase == 0 && now - lastFullScan >= 30.0 {
                 lastFullScan = now
@@ -2151,7 +2159,10 @@ final class GameLink {
             }
         }
         attached = unityBase != 0
-        if attached && metadataVA == 0 { locateMetadataBySize(bridge) }
+        if attached && metadataVA == 0 {
+            locateMetadataBySize(bridge)
+            if metadataVA == 0 { locateMetadataByMagic(bridge) }
+        }
         if attached {
             probeTaskPortIfRequested(bridge)
             probeIfNeeded()
@@ -2232,6 +2243,31 @@ final class GameLink {
 
     /// 只走伪造 task port 的读；失败返回 nil（区别于 readRemote 的补零语义），
     /// 这样扫描时能把「读不到」和「读到但不是 Mach-O」分开。
+    /// 不依赖 vfs/文件大小：直接扫内存找 global-metadata.dat 头。
+    /// Il2CppGlobalMetadataHeader: sanity=0xFAB11BAF, version 16..40。
+    private func locateMetadataByMagic(_ bridge: LaraBridge) {
+        let now = Date().timeIntervalSince1970
+        if now - lastMagicScan < 15 { return }
+        lastMagicScan = now
+        let regions = bridge.regions(forTask: task)
+        for r in regions {
+            guard let s = r["start"]?.uint64Value,
+                  let e = r["end"]?.uint64Value, e > s else { continue }
+            let sz = e - s
+            if sz < 0x10000 || sz > 0x20000000 { continue }
+            guard let d = strictRead(bridge, address: s, size: 0x1000), d.count >= 0x40 else { continue }
+            let sanity = d.withUnsafeBytes { $0.load(as: UInt32.self) }
+            guard sanity == 0xFAB11BAF else { continue }
+            let ver = d.withUnsafeBytes { $0.load(fromByteOffset: 4, as: Int32.self) }
+            guard ver >= 16 && ver <= 40 else { continue }
+            metadataVA = s
+            metadataSize = sz
+            UULOG(.info, "[UU-GAME]", "metadata by magic va=0x%llx size=%llu ver=%d", s, sz, ver)
+            return
+        }
+        UULOG(.info, "[UU-GAME]", "metadata magic scan miss regions=%d", regions.count)
+    }
+
     private func strictRead(_ bridge: LaraBridge, address: UInt64, size: Int) -> Data? {
         if taskPort != 0,
            let d = bridge.read(taskPort: taskPort, address: address, size: UInt64(size)),
