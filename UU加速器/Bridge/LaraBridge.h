@@ -38,8 +38,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (uint64_t)taskForProcess:(uint64_t)proc;
 - (uint32_t)pidForProcess:(uint64_t)proc;
 - (uint64_t)vmMapForTask:(uint64_t)task;
-- (uint64_t)ipcPortObjectForTask:(uint64_t)task port:(mach_port_t)port;
-- (uint64_t)kobjectForIpcPort:(uint64_t)port;
 
 /// 目标 task 的模块基址：遍历 vm_map，读每个 region 首 4KB 的 Mach-O 头，
 /// 用 LC_ID_DYLIB 的 install name 匹配 needle（例如 "UnityFramework"）。
@@ -60,8 +58,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// 叶子 PTE 取 PA，再经 libsptm_papt_ranges 换成内核可读 VA。
 /// 不写目标 vm_map、不引用目标 vm_object、不等目标 page-in。唯一读路径。
 - (BOOL)pmapReady NS_SWIFT_NAME(pmapReady());
-- (nullable NSData *)readWithPmapTask:(uint64_t)task address:(uint64_t)address size:(uint64_t)size
-    NS_SWIFT_NAME(pmapRead(task:address:size:));
 - (uint64_t)pmapTranslateTask:(uint64_t)task address:(uint64_t)va
     NS_SWIFT_NAME(pmapTranslate(task:address:));
 - (NSString *)pmapDescribe;

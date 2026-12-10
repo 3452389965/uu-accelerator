@@ -163,16 +163,6 @@ static void uu_seed_kernelcache(void) {
     return uu_pmap_init() ? YES : NO;
 }
 
-- (NSData *)readWithPmapTask:(uint64_t)task address:(uint64_t)address size:(uint64_t)size {
-    if (!uu_pmap_init() || size == 0) return nil;
-    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)size];
-    if (!data) return nil;
-    uint64_t got = uu_pmap_read(task, address, data.mutableBytes, size);
-    if (got == 0) return nil;
-    data.length = (NSUInteger)got;
-    return data;
-}
-
 - (uint64_t)pmapTranslateTask:(uint64_t)task address:(uint64_t)va {
     if (!uu_pmap_init()) return 0;
     uint64_t pa = 0;
@@ -313,16 +303,6 @@ static BOOL uu_proc_ident_ok(uint64_t proc, const char *name, pid_t want,
 - (uint64_t)vmMapForTask:(uint64_t)task {
     if (!ds_is_ready() || !task) return 0;
     return task_get_vm_map(task);
-}
-
-- (uint64_t)ipcPortObjectForTask:(uint64_t)task port:(mach_port_t)port {
-    if (!ds_is_ready() || !task || port == MACH_PORT_NULL) return 0;
-    return task_get_ipc_port_object(task, port);
-}
-
-- (uint64_t)kobjectForIpcPort:(uint64_t)port {
-    if (!ds_is_ready() || !port) return 0;
-    return ds_kreadptr(port + off_ipc_port_ip_kobject);
 }
 
 #pragma mark - 跨进程读（游戏内存）
