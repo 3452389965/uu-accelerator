@@ -276,8 +276,10 @@ static void uu_seed_kernelcache(void) {
             if (cmd == 0xd) { // LC_ID_DYLIB
                 uint32_t nameOff = *(uint32_t *)(page + off + 8);
                 if (nameOff >= 8 && nameOff < cmdsize) {
+                    size_t cap = (size_t)(cmdsize - nameOff);
                     const char *name = (const char *)(page + off + nameOff);
-                    if (strstr(name, want)) {
+                    size_t nlen = strnlen(name, cap);
+                    if (nlen < cap && strstr(name, want)) {
                         found = start;
                         *stop = YES;
                         return;
@@ -289,6 +291,58 @@ static void uu_seed_kernelcache(void) {
     });
 
     free(page);
+    return found;
+}
+
+- (uint64_t)findModuleBaseInTask:(uint64_t)task port:(uint32_t)port matching:(NSString *)needle {
+    if (!ds_is_ready() || !task || needle.length == 0) return 0;
+    if (port == 0) return [self findModuleBaseInTask:task matching:needle];
+
+    uint64_t map = task_get_vm_map(task);
+    if (!map) return 0;
+
+    const char *want = needle.UTF8String;
+    __block uint64_t found = 0;
+    vmmapiterateentries(map, ^(uint64_t start, uint64_t end, uint64_t entry, BOOL *stop) {
+        if (found) { *stop = YES; return; }
+        if (end <= start || (end - start) < 0x4000) return;
+        if (start < 0x10000ULL || start >= 0x0000800000000000ULL) return;
+        if (start & 0xFFFULL) return;
+        uint64_t size = end - start;
+        if (size > 0x4000) size = 0x4000;
+
+        NSData *d = [self readWithTaskPort:port address:start size:size];
+        if (!d || d.length < 0x1000) return;
+        const uint8_t *page = (const uint8_t *)d.bytes;
+
+        uint32_t magic = *(const uint32_t *)page;
+        BOOL is64 = (magic == 0xfeedfacf);
+        if (!is64 && magic != 0xfeedface) return;
+
+        uint32_t ncmds = *(const uint32_t *)(page + 16);
+        uint32_t sizeofcmds = *(const uint32_t *)(page + 20);
+        if (ncmds == 0 || ncmds > 512 || sizeofcmds < 8 || sizeofcmds > 0x3000) return;
+
+        uint32_t off = is64 ? 32 : 28;
+        for (uint32_t i = 0; i < ncmds; i++) {
+            if (off + 8 > 0x1000) break;
+            uint32_t cmd = *(const uint32_t *)(page + off);
+            uint32_t cmdsize = *(const uint32_t *)(page + off + 4);
+            if (cmdsize < 8 || off + cmdsize > 0x1000) break;
+            if (cmd == 0xd) {
+                uint32_t nameOff = *(const uint32_t *)(page + off + 8);
+                if (nameOff >= 8 && nameOff < cmdsize) {
+                    const char *name = (const char *)(page + off + nameOff);
+                    if (strstr(name, want)) {
+                        found = start;
+                        *stop = YES;
+                        return;
+                    }
+                }
+            }
+            off += cmdsize;
+        }
+    });
     return found;
 }
 

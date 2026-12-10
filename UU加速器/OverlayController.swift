@@ -474,7 +474,7 @@ final class OverlayController {
         // 只在 UU_GAME_PROBE=1 时启用，正常路径零开销。
         if _gameGateTick % 30 == 0,
            ProcessInfo.processInfo.environment["UU_GAME_PROBE"] == "1" {
-            GameLink.shared.refresh(force: true)
+            GameLink.shared.refresh()
             GameLink.shared.probe()
         }
         if _pollTick % 12 == 0 {
@@ -2146,7 +2146,7 @@ final class GameLink {
             lastModuleTry = now
             unityBase = findUnityBase(bridge)
             if unityBase == 0 {
-                let alt = bridge.findModuleBase(inTask: task, matching: "UnityFramework")
+                let alt = bridge.findModuleBase(inTask: task, port: taskPort, matching: "UnityFramework")
                 if alt != 0 {
                     unityBase = alt
                     UULOG(.info, "[UU-GAME]", "unity base via vmmap scan=0x%llx", alt)
@@ -2193,6 +2193,11 @@ final class GameLink {
             guard let start = r["start"]?.uint64Value,
                   let prot = r["prot"]?.intValue else { continue }
             if !includeAll && (prot & 4) == 0 { continue }
+            // vm_map 遍历不加锁，游戏加载时条目会被并发释放；只接受
+            // 用户态、页对齐、范围合理的条目，垃圾条目直接丢。
+            if start < 0x10000 || start >= 0x0000800000000000 { continue }
+            if (start & 0xFFF) != 0 { continue }
+            if let e = r["end"]?.uint64Value, e <= start { continue }
             scanned += 1
             guard let d = strictRead(bridge, address: start, size: 0x4000), d.count >= 0x1000 else {
                 if samples.count < 3 { samples.append(String(format: "0x%llx:fail", start)) }
@@ -2269,10 +2274,32 @@ final class GameLink {
     }
 
     private func strictRead(_ bridge: LaraBridge, address: UInt64, size: Int) -> Data? {
-        if taskPort != 0,
-           let d = bridge.read(taskPort: taskPort, address: address, size: UInt64(size)),
-           d.count == size {
-            return d
+        // 有伪 task port 时只走 mach_vm_read_overwrite（纯读）。
+        // 绝不退回 vmmapremotepage：那条路每次都要给目标 vm_object 加引用、
+        // 把伪造 vmmapentry 写进内核 zone，游戏加载时 vm_map 正在高频
+        // mmap/munmap，写内核结构就是 panic 来源。
+        if taskPort != 0 {
+            var out = Data(count: size)
+            var got = 0
+            let ok: Bool = out.withUnsafeMutableBytes { buf -> Bool in
+                guard let base = buf.baseAddress else { return false }
+                var off = 0
+                while off < size {
+                    let n = min(0x1000, size - off)
+                    if let d = bridge.read(taskPort: taskPort,
+                                           address: address + UInt64(off),
+                                           size: UInt64(n)), d.count == n {
+                        d.withUnsafeBytes { src in
+                            base.advanced(by: off).copyMemory(
+                                from: UnsafeRawBufferPointer(rebasing: src))
+                        }
+                        got += 1
+                    }
+                    off += 0x1000
+                }
+                return true
+            }
+            return (ok && got > 0) ? out : nil
         }
         var out = Data(count: size)
         var got = 0
@@ -2385,11 +2412,9 @@ final class GameLink {
         guard !probed, attached, metadataVA != 0 else { return }
         probed = true
         let bridge = KernelManager.shared.laraBridge
-        var head = [UInt8](repeating: 0, count: 64)
-        let ok: Bool = head.withUnsafeMutableBytes { buf in
-            guard let base = buf.baseAddress else { return false }
-            return bridge.copyRemotePage(metadataVA, task: task, into: base)
-        }
+        let headData = strictRead(bridge, address: metadataVA, size: 64) ?? Data()
+        let ok = headData.count == 64
+        let head = [UInt8](headData)
         if ok {
             let magic = String(format: "%02x%02x%02x%02x",
                                head[0], head[1], head[2], head[3])
@@ -2429,11 +2454,9 @@ final class GameLink {
               ProcessInfo.processInfo.environment["UU_DUMP_MODULE"] == "1",
               unityBase != 0 else { return }
         dumpedModule = true
-        var head = [UInt8](repeating: 0, count: 0x4000)
-        let ok: Bool = head.withUnsafeMutableBytes { buf in
-            guard let base = buf.baseAddress else { return false }
-            return bridge.copyRemotePage(unityBase, task: task, into: base)
-        }
+        let headData = strictRead(bridge, address: unityBase, size: 0x4000) ?? Data()
+        let head = [UInt8](headData)
+        let ok = head.count == 0x4000
         guard ok else {
             UULOG(.warn, "[UU-GAME]", "module header read failed base=0x%llx", unityBase)
             return
@@ -2475,10 +2498,29 @@ final class GameLink {
     /// 返回的 Data 长度始终等于 size（失败页补 0），调用方按段回填文件。
     private func readRemote(_ bridge: LaraBridge, address: UInt64, size: Int) -> Data? {
         guard size > 0 else { return Data() }
-        if taskPort != 0,
-           let d = bridge.read(taskPort: taskPort, address: address, size: UInt64(size)),
-           d.count == size {
-            return d
+        if taskPort != 0 {
+            // 只走 task port 纯读，失败就补 0，不回退 vmmapremotepage。
+            var out = Data(count: size)
+            var got = 0
+            let ok: Bool = out.withUnsafeMutableBytes { buf -> Bool in
+                guard let base = buf.baseAddress else { return false }
+                var off = 0
+                while off < size {
+                    let n = min(0x1000, size - off)
+                    if let d = bridge.read(taskPort: taskPort,
+                                           address: address + UInt64(off),
+                                           size: UInt64(n)), d.count == n {
+                        d.withUnsafeBytes { src in
+                            base.advanced(by: off).copyMemory(
+                                from: UnsafeRawBufferPointer(rebasing: src))
+                        }
+                        got += 1
+                    }
+                    off += 0x1000
+                }
+                return true
+            }
+            return (ok && got > 0) ? out : nil
         }
         var out = Data(count: size)
         let ok: Bool = out.withUnsafeMutableBytes { buf -> Bool in
@@ -2596,9 +2638,14 @@ final class GameLink {
         var okPages = 0
         while off < metadataSize {
             let va = metadataVA + off
-            let ok: Bool = page.withUnsafeMutableBytes { buf -> Bool in
-                guard let base = buf.baseAddress else { return false }
-                return bridge.copyRemotePage(va, task: task, into: base)
+            var ok = false
+            if let d = strictRead(bridge, address: va, size: 0x1000), d.count == 0x1000 {
+                page.withUnsafeMutableBytes { dst in
+                    d.withUnsafeBytes { src in
+                        dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: src))
+                    }
+                }
+                ok = true
             }
             if ok { okPages += 1; fh.write(Data(page)) }
             else { fh.write(Data(count: 0x1000)) }

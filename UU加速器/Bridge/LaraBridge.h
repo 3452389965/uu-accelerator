@@ -50,6 +50,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 用 LC_ID_DYLIB 的 install name 匹配 needle（例如 "UnityFramework"）。
 - (uint64_t)findModuleBaseInTask:(uint64_t)task matching:(NSString *)needle;
 
+/// 同上，但每页走伪 task port 的 mach_vm_read_overwrite（纯读，不写内核 vm_map）。
+/// port == 0 时退回 vmmapremotepage 路径。游戏加载期间 vm_map 高频变更，
+/// 写内核 vmmapentry 的路径会与 mmap/munmap 赛跑，必须优先用这条。
+- (uint64_t)findModuleBaseInTask:(uint64_t)task port:(uint32_t)port matching:(NSString *)needle;
+
 /// 目标 task 的虚拟内存区间快照（start/end，按地址升序，最多 4096 条）。
 - (NSArray<NSDictionary<NSString *, NSNumber *> *> *)regionsForTask:(uint64_t)task;
 
