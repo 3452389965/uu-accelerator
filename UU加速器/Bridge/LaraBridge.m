@@ -5,6 +5,7 @@
 
 #import "LaraBridge.h"
 #import "darksword.h"
+#import "pmap.h"
 #import "offsets.h"
 #import "utils.h"
 #import "vm.h"
@@ -160,6 +161,35 @@ static void uu_seed_kernelcache(void) {
     ds_kwrite64(address, value);
 }
 
+#pragma mark - AX physical_read (pmap)
+
+- (BOOL)pmapReady {
+    return uu_pmap_init() ? YES : NO;
+}
+
+- (nullable NSData *)readWithPmapTask:(uint64_t)task address:(uint64_t)address size:(uint64_t)size {
+    if (!uu_pmap_init() || size == 0) return nil;
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)size];
+    if (!data) return nil;
+    uint64_t got = uu_pmap_read(task, address, data.mutableBytes, size);
+    if (got == 0) return nil;
+    data.length = (NSUInteger)got;
+    return data;
+}
+
+- (uint64_t)pmapTranslateTask:(uint64_t)task address:(uint64_t)va {
+    if (!uu_pmap_init()) return 0;
+    uint64_t pa = 0;
+    if (!uu_pmap_translate(task, va, &pa)) return 0;
+    return pa;
+}
+
+- (NSString *)pmapDescribe {
+    char buf[512];
+    uu_pmap_describe(buf, sizeof(buf));
+    return [NSString stringWithUTF8String:buf] ?: @"";
+}
+
 #pragma mark - AX 式进程/任务定位
 
 - (uint64_t)findProcessNamed:(NSString *)name {
@@ -257,7 +287,12 @@ static void uu_seed_kernelcache(void) {
     vmmapiterateentries(map, ^(uint64_t start, uint64_t end, uint64_t entry, BOOL *stop) {
         if (found) { *stop = YES; return; }
         if (end <= start || (end - start) < 0x4000) return;
-        if (![self copyRemotePage:start task:task into:page]) return;
+        BOOL got = NO;
+        if (uu_pmap_init()) {
+            got = (uu_pmap_read(task, start, page, 0x1000) == 0x1000);
+        }
+        if (!got) got = [self copyRemotePage:start task:task into:page];
+        if (!got) return;
 
         uint32_t magic = *(uint32_t *)page;
         BOOL is64 = (magic == 0xfeedfacf);

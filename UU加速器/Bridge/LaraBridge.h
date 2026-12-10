@@ -67,6 +67,15 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 任务端口（实验）：把本进程一个 receive right 的 ip_kobject 指向目标 task，
 /// 用 mach_vm_read_overwrite 读匿名堆页（vmmapremotepage 只对文件页有效）。
+/// AX physical_read：task -> vm_map -> pmap -> tte 页表遍历，叶子 PTE 取 PA，
+/// 再经 libsptm_papt_ranges 换成内核可读 VA。不写目标 vm_map、不等目标 page-in。
+- (BOOL)pmapReady NS_SWIFT_NAME(pmapReady());
+- (nullable NSData *)readWithPmapTask:(uint64_t)task address:(uint64_t)address size:(uint64_t)size
+    NS_SWIFT_NAME(pmapRead(task:address:size:));
+- (uint64_t)pmapTranslateTask:(uint64_t)task address:(uint64_t)va
+    NS_SWIFT_NAME(pmapTranslate(task:address:));
+- (NSString *)pmapDescribe;
+
 - (uint32_t)createTaskPortForTask:(uint64_t)task NS_SWIFT_NAME(createTaskPort(forTask:));
 - (nullable NSData *)readWithTaskPort:(uint32_t)port address:(uint64_t)address size:(uint64_t)size NS_SWIFT_NAME(read(taskPort:address:size:));
 - (void)destroyTaskPort:(uint32_t)port NS_SWIFT_NAME(destroyTaskPort(_:));

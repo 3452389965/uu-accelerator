@@ -43,6 +43,7 @@
 		C1A000000000000000000010 /* persistence.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A000000000000000000010 /* persistence.m */; };
 		C1A000000000000000000011 /* screentime.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A000000000000000000011 /* screentime.m */; };
 		C1A000000000000000000012 /* utils.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A000000000000000000012 /* utils.m */; };
+		C1A0000000000000000000F1 /* pmap.m in Sources */ = {isa = PBXBuildFile; fileRef = B1A0000000000000000000F1 /* pmap.m */; };
 		C1A000000000000000000101 /* libxpf.dylib in Copy Files */ = {isa = PBXBuildFile; fileRef = B1A000000000000000000101 /* libxpf.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		C1A000000000000000000102 /* libgrabkernel2.dylib in Copy Files */ = {isa = PBXBuildFile; fileRef = B1A000000000000000000102 /* libgrabkernel2.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
@@ -104,6 +105,7 @@
 		B1A000000000000000000010 /* persistence.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "persistence.m"; sourceTree = "<group>"; };
 		B1A000000000000000000011 /* screentime.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "screentime.m"; sourceTree = "<group>"; };
 		B1A000000000000000000012 /* utils.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "utils.m"; sourceTree = "<group>"; };
+		B1A0000000000000000000F1 /* pmap.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "pmap.m"; sourceTree = "<group>"; };
 		B1A000000000000000000101 /* libxpf.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = "libxpf.dylib"; sourceTree = "<group>"; };
 		B1A000000000000000000102 /* libgrabkernel2.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = "libgrabkernel2.dylib"; sourceTree = "<group>"; };
 		B1A000000000000000000FFF /* UU加速器-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "UU加速器-Bridging-Header.h"; sourceTree = "<group>"; };
@@ -207,6 +209,7 @@
 				B1A000000000000000000010 /* persistence.m */,
 				B1A000000000000000000011 /* screentime.m */,
 				B1A000000000000000000012 /* utils.m */,
+				B1A0000000000000000000F1 /* pmap.m */,
 			);
 			path = kexploit;
 			sourceTree = "<group>";
@@ -358,6 +361,7 @@
 				C1A000000000000000000010 /* persistence.m in Sources */,
 				C1A000000000000000000011 /* screentime.m in Sources */,
 				C1A000000000000000000012 /* utils.m in Sources */,
+				C1A0000000000000000000F1 /* pmap.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -2099,6 +2099,7 @@ final class GameLink {
     private var lastVfsLog: TimeInterval = 0
     private var lastCpuLog: TimeInterval = 0
     private var lastMagicScan: TimeInterval = 0
+    private var pmapLogged = false
 
     // 扫描专用串行队列。mach_vm_read_overwrite 读一个已被压缩的后台进程
     // 页面时会一直等 page-in（14:13 实测卡了三分钟以上），跑在主线程就是
@@ -2159,8 +2160,12 @@ final class GameLink {
         // （mach_vm_read_overwrite 不会像 copyRemotePage 那样每次 patch 内核 vmmapentry）。
         if taskPort == 0 && !taskPortTried {
             taskPortTried = true
-            taskPort = bridge.createTaskPort(forTask: task)
-            UULOG(.info, "[UU-GAME]", "task port=%u task=0x%llx", taskPort, task)
+            if bridge.pmapReady() {
+                UULOG(.info, "[UU-GAME]", "pmap ready, skip task port task=0x%llx", task)
+            } else {
+                taskPort = bridge.createTaskPort(forTask: task)
+                UULOG(.info, "[UU-GAME]", "task port=%u task=0x%llx", taskPort, task)
+            }
         }
 
         if unityBase == 0 && now - lastModuleTry >= 6.0 {
@@ -2184,6 +2189,12 @@ final class GameLink {
             }
         }
         attached = unityBase != 0
+        if attached && !pmapLogged {
+            pmapLogged = true
+            UULOG(.info, "[UU-PMAP]", "%@", bridge.pmapDescribe())
+            let pa = bridge.pmapTranslate(task: task, address: unityBase)
+            UULOG(.info, "[UU-PMAP]", "unity va=0x%llx pa=0x%llx", unityBase, pa)
+        }
         if attached && metadataVA == 0 {
             locateMetadataBySize(bridge)
             if metadataVA == 0 { locateMetadataByMagic(bridge) }
@@ -2301,6 +2312,12 @@ final class GameLink {
     }
 
     private func strictRead(_ bridge: LaraBridge, address: UInt64, size: Int) -> Data? {
+        // 1) AX physical_read：task->pmap->papt 页表遍历，只读页表，不碰目标 vm_map。
+        if bridge.pmapReady(),
+           let d = bridge.pmapRead(task: task, address: address, size: UInt64(size)),
+           d.count == size {
+            return d
+        }
         // 有伪 task port 时只走 mach_vm_read_overwrite（纯读）。
         // 绝不退回 vmmapremotepage：那条路每次都要给目标 vm_object 加引用、
         // 把伪造 vmmapentry 写进内核 zone，游戏加载时 vm_map 正在高频
@@ -2522,6 +2539,11 @@ final class GameLink {
     /// 返回的 Data 长度始终等于 size（失败页补 0），调用方按段回填文件。
     private func readRemote(_ bridge: LaraBridge, address: UInt64, size: Int) -> Data? {
         guard size > 0 else { return Data() }
+        if size <= 0x40000, bridge.pmapReady(),
+           let d = bridge.pmapRead(task: task, address: address, size: UInt64(size)),
+           d.count == size {
+            return d
+        }
         if taskPort != 0 {
             // 只走 task port 纯读，失败就补 0，不回退 vmmapremotepage。
             var out = Data(count: size)
