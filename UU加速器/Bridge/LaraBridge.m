@@ -14,11 +14,6 @@
 #import <mach/mach.h>
 /* iOS SDK 的 <mach/mach_vm.h> 是 "#error unsupported" 桩，mach_vm_* 原型
  * 需要自己声明（与 KXP.m / KernelPrimitives.m 同做法）。 */
-extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
-                                            mach_vm_address_t address,
-                                            mach_vm_size_t size,
-                                            mach_vm_address_t data,
-                                            mach_vm_size_t *outsize);
 #import <fcntl.h>
 #import <unistd.h>
 #import <objc/message.h>
@@ -167,7 +162,7 @@ static void uu_seed_kernelcache(void) {
     return uu_pmap_init() ? YES : NO;
 }
 
-- (nullable NSData *)readWithPmapTask:(uint64_t)task address:(uint64_t)address size:(uint64_t)size {
+- (NSData *)readWithPmapTask:(uint64_t)task address:(uint64_t)address size:(uint64_t)size {
     if (!uu_pmap_init() || size == 0) return nil;
     NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)size];
     if (!data) return nil;
@@ -239,41 +234,6 @@ static void uu_seed_kernelcache(void) {
 
 #pragma mark - 跨进程读（游戏内存）
 
-- (BOOL)copyRemotePage:(uint64_t)address task:(uint64_t)task into:(void *)buffer {
-    if (!ds_is_ready() || !task || !buffer) return NO;
-    // 用户态 VA 上限（arm64 用户空间 < 2^47），内核地址不走这条路。
-    if (address == 0 || address >= 0x0000800000000000ULL) return NO;
-
-    uint64_t map = task_get_vm_map(task);
-    if (!map) return NO;
-
-    uint64_t page = address & ~0xFFFULL;
-    // 子映射 / 内核对象不能走 pager 映射：vme_object 字段此时是 submap 指针，
-    // 当成 vm_object 解引用会读到非法内核地址（set_target_kaddr 抛异常）。
-    uint64_t entry = vmmapfindentry(map, page);
-    if (!entry) return NO;
-    struct vmmapentry ve = {0};
-    ds_kreadbuf(entry, &ve, sizeof(ve));
-    if (ve.is_sub_map || ve.vme_kernel_object) return NO;
-
-    struct vmshmem sh = {0};
-    @try {
-        sh = vmmapremotepage(map, page);
-    } @catch (NSException *e) {
-        // set_target_kaddr 对非法 vm_object 会抛 dsexception；这里吞掉并跳过该页，
-        // 不能让一次探测把整个 App 带走。
-        return NO;
-    }
-    if (!sh.used || !sh.localAddress) {
-        if (sh.port) mach_port_deallocate(mach_task_self(), (mach_port_t)sh.port);
-        return NO;
-    }
-    memcpy(buffer, (void *)(uintptr_t)sh.localAddress, 0x1000);
-    vm_deallocate(mach_task_self(), (vm_address_t)sh.localAddress, 0x1000);
-    if (sh.port) mach_port_deallocate(mach_task_self(), (mach_port_t)sh.port);
-    return YES;
-}
-
 - (uint64_t)findModuleBaseInTask:(uint64_t)task matching:(NSString *)needle {
     if (!ds_is_ready() || !task || needle.length == 0) return 0;
     uint64_t map = task_get_vm_map(task);
@@ -287,12 +247,10 @@ static void uu_seed_kernelcache(void) {
     vmmapiterateentries(map, ^(uint64_t start, uint64_t end, uint64_t entry, BOOL *stop) {
         if (found) { *stop = YES; return; }
         if (end <= start || (end - start) < 0x4000) return;
-        BOOL got = NO;
-        if (uu_pmap_init()) {
-            got = (uu_pmap_read(task, start, page, 0x1000) == 0x1000);
-        }
-        if (!got) got = [self copyRemotePage:start task:task into:page];
-        if (!got) return;
+        // 唯一读路径：AX physical_read（pmap/papt）。pmap 不就绪就整轮放弃，
+        // 不回退 vmmapremotepage / task port。
+        if (!uu_pmap_init()) { *stop = YES; return; }
+        if (uu_pmap_read(task, start, page, 0x1000) != 0x1000) return;
 
         uint32_t magic = *(uint32_t *)page;
         BOOL is64 = (magic == 0xfeedfacf);
@@ -326,58 +284,6 @@ static void uu_seed_kernelcache(void) {
     });
 
     free(page);
-    return found;
-}
-
-- (uint64_t)findModuleBaseInTask:(uint64_t)task port:(uint32_t)port matching:(NSString *)needle {
-    if (!ds_is_ready() || !task || needle.length == 0) return 0;
-    if (port == 0) return [self findModuleBaseInTask:task matching:needle];
-
-    uint64_t map = task_get_vm_map(task);
-    if (!map) return 0;
-
-    const char *want = needle.UTF8String;
-    __block uint64_t found = 0;
-    vmmapiterateentries(map, ^(uint64_t start, uint64_t end, uint64_t entry, BOOL *stop) {
-        if (found) { *stop = YES; return; }
-        if (end <= start || (end - start) < 0x4000) return;
-        if (start < 0x10000ULL || start >= 0x0000800000000000ULL) return;
-        if (start & 0xFFFULL) return;
-        uint64_t size = end - start;
-        if (size > 0x4000) size = 0x4000;
-
-        NSData *d = [self readWithTaskPort:port address:start size:size];
-        if (!d || d.length < 0x1000) return;
-        const uint8_t *page = (const uint8_t *)d.bytes;
-
-        uint32_t magic = *(const uint32_t *)page;
-        BOOL is64 = (magic == 0xfeedfacf);
-        if (!is64 && magic != 0xfeedface) return;
-
-        uint32_t ncmds = *(const uint32_t *)(page + 16);
-        uint32_t sizeofcmds = *(const uint32_t *)(page + 20);
-        if (ncmds == 0 || ncmds > 512 || sizeofcmds < 8 || sizeofcmds > 0x3000) return;
-
-        uint32_t off = is64 ? 32 : 28;
-        for (uint32_t i = 0; i < ncmds; i++) {
-            if (off + 8 > 0x1000) break;
-            uint32_t cmd = *(const uint32_t *)(page + off);
-            uint32_t cmdsize = *(const uint32_t *)(page + off + 4);
-            if (cmdsize < 8 || off + cmdsize > 0x1000) break;
-            if (cmd == 0xd) {
-                uint32_t nameOff = *(const uint32_t *)(page + off + 8);
-                if (nameOff >= 8 && nameOff < cmdsize) {
-                    const char *name = (const char *)(page + off + nameOff);
-                    if (strstr(name, want)) {
-                        found = start;
-                        *stop = YES;
-                        return;
-                    }
-                }
-            }
-            off += cmdsize;
-        }
-    });
     return found;
 }
 
@@ -519,7 +425,7 @@ static uint32_t gForgedOrigBits = 0;
     kern_return_t kr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port);
     if (kr != KERN_SUCCESS) return 0;
 
-    // mach_vm_read_overwrite / task_info 的端口参数按 COPY_SEND 取权，
+    // task_info 的端口参数按 COPY_SEND 取权，
     // 只有 receive right 时 ip_srights == 0，转换直接返回
     // MACH_SEND_INVALID_DEST（0x10000003，13:21 那次 readOK=0 就是它）。
     // 先在同一 name 上补一个 MAKE_SEND，把 ip_srights 抬到 1，再伪造 kobject。
@@ -534,7 +440,7 @@ static uint32_t gForgedOrigBits = 0;
         return 0;
     }
     // 只改一个端口：ip_kobject -> target task，io_bits 的 type 改成 IKOT_TASK(2)。
-    // 读路径（mach_vm_read_overwrite）只走 convert_port_to_task，不碰 UI/异常端口。
+    // 该端口只服务 task_info（CPU 计时），不参与任何内存读。
     uint64_t origK = ds_kread64(ipc + off_ipc_port_ip_kobject);
     uint32_t origB = ds_kread32(ipc);
     gForgedIPC = ipc;
@@ -544,34 +450,6 @@ static uint32_t gForgedOrigBits = 0;
     ds_kwrite32(ipc, (origB & ~0xffu) | 2u);
     uu_trace("bridge: forged task port created");
     return (uint32_t)port;
-}
-
-- (NSData *)readWithTaskPort:(uint32_t)port address:(uint64_t)address size:(uint64_t)size {
-    if (!port || !address || size == 0 || size > (64u << 20)) return nil;
-    void *buf = malloc((size_t)size);
-    if (!buf) return nil;
-    mach_vm_size_t out = 0;
-    kern_return_t kr = mach_vm_read_overwrite((mach_port_t)port,
-                                              (mach_vm_address_t)address,
-                                              (mach_vm_size_t)size,
-                                              (mach_vm_address_t)(uintptr_t)buf,
-                                              &out);
-    if (kr != KERN_SUCCESS) {
-        static int logged = 0;
-        if (!logged) {
-            logged = 1;
-            char line[160];
-            snprintf(line, sizeof(line),
-                     "bridge: task port read failed kr=0x%x addr=0x%llx size=0x%llx",
-                     kr, (unsigned long long)address, (unsigned long long)size);
-            uu_trace(line);
-        }
-        free(buf);
-        return nil;
-    }
-    NSData *data = [NSData dataWithBytes:buf length:(NSUInteger)out];
-    free(buf);
-    return data;
 }
 
 - (void)destroyTaskPort:(uint32_t)port {

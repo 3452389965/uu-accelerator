@@ -2090,6 +2090,7 @@ final class GameLink {
     private var task: UInt64 = 0
     private var taskPort: UInt32 = 0
     private var taskPortTried = false
+    private var pmapFailLogged = false
     private var lastTry: TimeInterval = 0
     private var lastModuleTry: TimeInterval = 0
     private var lastFullScan: TimeInterval = 0
@@ -2102,9 +2103,8 @@ final class GameLink {
     private var pmapLogged = false
     private var pmapLogged2 = false
 
-    // 扫描专用串行队列。mach_vm_read_overwrite 读一个已被压缩的后台进程
-    // 页面时会一直等 page-in（14:13 实测卡了三分钟以上），跑在主线程就是
-    // 整 App 假死：日志停在 task port 那一行，心跳和 poll 全停。
+    // 扫描专用串行队列。模块扫描要走上千次 pmap 走表，放主线程会拖慢心跳和
+    // poll；读路径本身不再有 page-in 等待（AX physical_read 只读页表与 papt 窗口）。
     private let scanQueue = DispatchQueue(label: "uu.gamelink.scan", qos: .utility)
     private var scanning = false
 
@@ -2163,32 +2163,29 @@ final class GameLink {
             UULOG(.info, "[UU-PMAP]", "%@", bridge.pmapDescribe())
         }
 
-        // 伪造 task port 与 attach 解耦：模块扫描、metadata 读、实体读都优先走它
-        // （mach_vm_read_overwrite 不会像 copyRemotePage 那样每次 patch 内核 vmmapentry）。
-        if taskPort == 0 && !taskPortTried {
-            taskPortTried = true
-            if bridge.pmapReady() {
-                UULOG(.info, "[UU-GAME]", "pmap ready, skip task port task=0x%llx", task)
-            } else {
-                taskPort = bridge.createTaskPort(forTask: task)
-                UULOG(.info, "[UU-GAME]", "task port=%u task=0x%llx", taskPort, task)
+        // 唯一读路径：AX physical_read（task→vm_map+0x28→pmap+0x40→papt）。
+        // pmap 不就绪就停在这里，不建立 task port / vmmapremotepage 回退。
+        guard bridge.pmapReady() else {
+            if !pmapFailLogged {
+                pmapFailLogged = true
+                UULOG(.warn, "[UU-GAME]", "pmap init failed: %@", bridge.pmapDescribe())
             }
+            return
         }
 
         if unityBase == 0 && now - lastModuleTry >= 6.0 {
             lastModuleTry = now
             unityBase = findUnityBase(bridge)
             if unityBase == 0 {
-                let alt = bridge.findModuleBase(inTask: task, port: taskPort, matching: "UnityFramework")
+                let alt = bridge.findModuleBase(inTask: task, matching: "UnityFramework")
                 if alt != 0 {
                     unityBase = alt
                     UULOG(.info, "[UU-GAME]", "unity base via vmmap scan=0x%llx", alt)
                 }
             }
             // r-x 过滤可能被 prot 字段误读挡掉，30s 补一次全区间扫描。
-            // 全量扫描（1200+ region）每轮都要给每个 vmmapentry 走一次
-            // vmmapremotepage，游戏加载期就是拿它和 mmap/munmap 赛跑。
-            // 默认关，只有显式 UU_SCAN_ALL=1 才跑。
+            // 全量扫描仍是 pmap 单页读，不写内核结构；默认关，避免每 30s
+            // 多扫上千个 region，只有显式 UU_SCAN_ALL=1 才跑。
             if unityBase == 0 && now - lastFullScan >= 30.0,
                ProcessInfo.processInfo.environment["UU_SCAN_ALL"] == "1" {
                 lastFullScan = now
@@ -2206,7 +2203,6 @@ final class GameLink {
             if metadataVA == 0 { locateMetadataByMagic(bridge) }
         }
         if attached {
-            probeTaskPortIfRequested(bridge)
             probeIfNeeded()
         }
         dumpGameFilesIfRequested()
@@ -2222,8 +2218,7 @@ final class GameLink {
 
     /// 只扫 r-x 区（vmmapentry.protection 含 VM_PROT_EXECUTE），读每区首页判
     /// MH_MAGIC_64 + LC_ID_DYLIB 是否含 UnityFramework。游戏进程有一万多个
-    /// vmmap 区，逐区 copyRemotePage 会把内核 vmmapentry 改烂（每页一次），
-    /// 所以必须按 protection 收窄到几十个可执行区。
+    /// vmmap 区，全量逐区走表代价高，所以按 protection 收窄到几十个可执行区。
     private func findUnityBase(_ bridge: LaraBridge, includeAll: Bool = false) -> UInt64 {
         let regions = bridge.regions(forTask: task)
         regionCount = regions.count
@@ -2318,51 +2313,12 @@ final class GameLink {
     }
 
     private func strictRead(_ bridge: LaraBridge, address: UInt64, size: Int) -> Data? {
-        // 1) AX physical_read：task->pmap->papt 页表遍历，只读页表，不碰目标 vm_map。
-        if bridge.pmapReady(),
-           let d = bridge.pmapRead(task: task, address: address, size: UInt64(size)),
-           d.count == size {
-            return d
-        }
-        // 有伪 task port 时只走 mach_vm_read_overwrite（纯读）。
-        // 绝不退回 vmmapremotepage：那条路每次都要给目标 vm_object 加引用、
-        // 把伪造 vmmapentry 写进内核 zone，游戏加载时 vm_map 正在高频
-        // mmap/munmap，写内核结构就是 panic 来源。
-        if taskPort != 0 {
-            var out = Data(count: size)
-            var got = 0
-            let ok: Bool = out.withUnsafeMutableBytes { buf -> Bool in
-                guard let base = buf.baseAddress else { return false }
-                var off = 0
-                while off < size {
-                    let n = min(0x1000, size - off)
-                    if let d = bridge.read(taskPort: taskPort,
-                                           address: address + UInt64(off),
-                                           size: UInt64(n)), d.count == n {
-                        (d as NSData).getBytes(base.advanced(by: off), length: n)
-                        got += 1
-                    }
-                    off += 0x1000
-                }
-                return true
-            }
-            return (ok && got > 0) ? out : nil
-        }
-        // 最后手段：vmmapremotepage 会写内核 vmmapentry，只在显式 UU_SCAN_ALL=1 时允许。
-        guard ProcessInfo.processInfo.environment["UU_SCAN_ALL"] == "1" else { return nil }
-        var out = Data(count: size)
-        var got = 0
-        let ok: Bool = out.withUnsafeMutableBytes { buf -> Bool in
-            guard let base = buf.baseAddress else { return false }
-            var off = 0
-            while off < size {
-                if bridge.copyRemotePage(address + UInt64(off), task: task,
-                                         into: base.advanced(by: off)) { got += 1 }
-                off += 0x1000
-            }
-            return true
-        }
-        return (ok && got > 0) ? out : nil
+        // 唯一读路径：AX physical_read（task→vm_map+0x28→pmap+0x40→papt 走表）。
+        // 只读页表与 papt 线性窗口，不写目标 vm_map，不建 task port，不等 page-in。
+        guard size > 0, bridge.pmapReady() else { return nil }
+        guard let d = bridge.pmapRead(task: task, address: address, size: UInt64(size)),
+              d.count == size else { return nil }
+        return d
     }
 
     /// global-metadata.dat 是 mmap 的只读文件页，区间大小等于文件大小按页取整。
@@ -2470,30 +2426,8 @@ final class GameLink {
             UULOG(.info, "[UU-GAME]", "metadata head magic=%@ va=0x%llx size=%llu",
                   magic, metadataVA, metadataSize)
         }
-        probeTaskPortIfRequested(bridge)
         dumpModuleHeaderIfRequested(bridge)
         dumpMetadataIfRequested(bridge)
-    }
-
-    /// UU_TASKPORT=1：验证伪造 task port 能否读匿名堆页（实体对象所在页）。
-    private func probeTaskPortIfRequested(_ bridge: LaraBridge) {
-        guard !taskPortTried,
-              ProcessInfo.processInfo.environment["UU_TASKPORT"] == "1",
-              attached else { return }
-        taskPortTried = true
-        taskPort = bridge.createTaskPort(forTask: task)
-        guard taskPort != 0 else {
-            UULOG(.warn, "[UU-GAME]", "task port create failed task=0x%llx", task)
-            return
-        }
-        if let data = bridge.read(taskPort: taskPort, address: unityBase, size: 0x1000),
-           data.count >= 4 {
-            let magic = data.withUnsafeBytes { $0.load(as: UInt32.self) }
-            UULOG(.info, "[UU-GAME]", "task port read ok magic=0x%08x port=%u",
-                  magic, taskPort)
-        } else {
-            UULOG(.warn, "[UU-GAME]", "task port read failed port=%u", taskPort)
-        }
     }
 
     /// 把 UnityFramework 的 Mach-O 头 + 段表落盘/落日志：后续按 __TEXT 区间
@@ -2543,47 +2477,25 @@ final class GameLink {
 
     // MARK: - 内存镜像 dump（绕过 FairPlay）
 
-    /// 优先走伪造 task port 一次读大块；失败再退回逐页 copyRemotePage。
-    /// 返回的 Data 长度始终等于 size（失败页补 0），调用方按段回填文件。
+    /// 只走 AX physical_read；返回的 Data 长度始终等于 size（失败页补 0），
+    /// 调用方按段回填文件。
     private func readRemote(_ bridge: LaraBridge, address: UInt64, size: Int) -> Data? {
         guard size > 0 else { return Data() }
-        if size <= 0x40000, bridge.pmapReady(),
-           let d = bridge.pmapRead(task: task, address: address, size: UInt64(size)),
-           d.count == size {
-            return d
-        }
-        if taskPort != 0 {
-            // 只走 task port 纯读，失败就补 0，不回退 vmmapremotepage。
-            var out = Data(count: size)
-            var got = 0
-            let ok: Bool = out.withUnsafeMutableBytes { buf -> Bool in
-                guard let base = buf.baseAddress else { return false }
-                var off = 0
-                while off < size {
-                    let n = min(0x1000, size - off)
-                    if let d = bridge.read(taskPort: taskPort,
-                                           address: address + UInt64(off),
-                                           size: UInt64(n)), d.count == n {
-                        (d as NSData).getBytes(base.advanced(by: off), length: n)
-                        got += 1
-                    }
-                    off += 0x1000
-                }
-                return true
-            }
-            return (ok && got > 0) ? out : nil
-        }
+        guard bridge.pmapReady() else { return nil }
         var out = Data(count: size)
         let ok: Bool = out.withUnsafeMutableBytes { buf -> Bool in
             guard let base = buf.baseAddress else { return false }
             var off = 0
             while off < size {
-                let p = base.advanced(by: off)
-                let n = min(0x1000, size - off)
-                if !bridge.copyRemotePage(address + UInt64(off), task: task, into: p) {
-                    memset(p, 0, n)
+                let n = min(0x4000, size - off)
+                if let d = bridge.pmapRead(task: task,
+                                           address: address + UInt64(off),
+                                           size: UInt64(n)), d.count == n {
+                    (d as NSData).getBytes(base.advanced(by: off), length: n)
+                } else {
+                    memset(base.advanced(by: off), 0, n)
                 }
-                off += 0x1000
+                off += 0x4000
             }
             return true
         }
@@ -2601,7 +2513,6 @@ final class GameLink {
               ProcessInfo.processInfo.environment["UU_DUMP_UNITY"] == "1",
               attached, unityBase != 0 else { return }
         dumpedUnityImage = true
-        if taskPort == 0 { taskPort = bridge.createTaskPort(forTask: task) }
 
         guard let head = readRemote(bridge, address: unityBase, size: 0x4000),
               head.count == 0x4000 else {
