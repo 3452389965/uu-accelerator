@@ -2146,7 +2146,7 @@ final class GameLink {
             lastModuleTry = now
             unityBase = findUnityBase(bridge)
             if unityBase == 0 {
-                let alt = bridge.findModuleBaseInTask(task, matching: "UnityFramework")
+                let alt = bridge.findModuleBase(inTask: task, matching: "UnityFramework")
                 if alt != 0 {
                     unityBase = alt
                     UULOG(.info, "[UU-GAME]", "unity base via vmmap scan=0x%llx", alt)
